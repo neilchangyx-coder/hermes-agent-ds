@@ -198,6 +198,20 @@ TOOLSETS = {
         "includes": []
     },
 
+    "ds_analysis": {
+        "description": "Prototype DS analysis tools for business intent, SQL validation, synthetic warehouse execution, and redacted recall",
+        "tools": [
+            "ds_context_build",
+            "ds_catalog_resolve",
+            "ds_sql_plan_validate",
+            "ds_warehouse_query",
+            "ds_side_channel_lookup",
+            "ds_record_finding",
+            "ds_trace_get",
+        ],
+        "includes": []
+    },
+
     # "honcho" toolset removed — Honcho is now a memory provider plugin.
     # Tools are injected via MemoryManager, not the toolset system.
 

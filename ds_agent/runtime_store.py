@@ -1,0 +1,190 @@
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from threading import RLock
+from typing import Any
+from uuid import uuid4
+
+from ds_agent.domain import DEFAULT_DOMAIN
+from ds_agent.memory import DSKBMemoryProvider, PrefetchResult
+from ds_agent.models import QueryPlan, SessionSearchResult
+from ds_agent.tools import DSToolRuntime, redacted_trace, sanitize_for_memory
+
+
+@dataclass
+class DSRunState:
+    """Process-local state shared by Hermes parent and child tool calls."""
+
+    ds_run_id: str
+    session_id: str
+    turn_id: str
+    question: str
+    caller_user_id: str | None
+    kb: DSKBMemoryProvider
+    prefetch: PrefetchResult
+    runtime: DSToolRuntime
+    raw_trace: dict[str, Any]
+    finalized_trace: dict[str, Any] | None = None
+
+    def add_tool_event(self, tool: str, payload: dict[str, Any]) -> None:
+        self.raw_trace.setdefault("tool_results", []).append({"tool": tool, **payload})
+        self.finalized_trace = None
+
+    def add_finding(self, finding: dict[str, Any]) -> None:
+        self.raw_trace.setdefault("key_findings", []).append(sanitize_for_memory(finding))
+        self.finalized_trace = None
+
+    def set_final_answer(self, final_answer: str) -> None:
+        self.raw_trace["approved_final_answer"] = sanitize_for_memory(final_answer)
+        self.finalized_trace = None
+
+    def trace(self) -> dict[str, Any]:
+        if self.finalized_trace is None:
+            self.finalized_trace = redacted_trace(self.raw_trace)
+        return self.finalized_trace
+
+    def hermes_memory_entry(self) -> str:
+        trace = self.trace()
+        bio = trace.get("bio", {})
+        snapshot = trace.get("curated_snapshot", {})
+        findings = trace.get("key_findings", [])
+        finding_summaries = []
+        for finding in findings:
+            if isinstance(finding, dict):
+                summary = finding.get("summary") or finding.get("answer")
+                if summary:
+                    finding_summaries.append(str(summary))
+        return "\n".join(
+            [
+                "DS Analysis Agent run summary:",
+                f"- domain: {DEFAULT_DOMAIN.display_name} ({DEFAULT_DOMAIN.domain_id})",
+                f"- question: {self.question}",
+                f"- caller_user_id: {self.caller_user_id or '<missing>'}",
+                f"- feature: {bio.get('feature') if isinstance(bio, dict) else None}",
+                f"- metric: {bio.get('metric') if isinstance(bio, dict) else None}",
+                f"- time_window: {bio.get('time_window') if isinstance(bio, dict) else None}",
+                f"- confidence: {bio.get('confidence') if isinstance(bio, dict) else None}",
+                f"- curated_snapshot: {snapshot if isinstance(snapshot, dict) else {}}",
+                f"- key_findings: {finding_summaries[:4]}",
+                "- raw warehouse rows: not persisted; use DS tools to re-run under current caller identity.",
+            ]
+        )
+
+
+@dataclass
+class DSRuntimeStore:
+    """Small in-memory run registry for active synthetic DS/Hermes runs.
+
+    Durable retention belongs to Hermes global memory/session history. This
+    store is intentionally process-local and should only hold per-run capability
+    state such as context tokens and validated query handles.
+    """
+
+    runs: dict[str, DSRunState] = field(default_factory=dict)
+    _lock: RLock = field(default_factory=RLock)
+
+    def create_run(self, question: str, caller_user_id: str | None, kb_available: bool = True) -> DSRunState:
+        with self._lock:
+            ds_run_id = "dsrun_" + uuid4().hex[:12]
+            session_id = f"ds_sess_{uuid4().hex[:8]}"
+            turn_id = f"turn_{uuid4().hex[:8]}"
+            kb = DSKBMemoryProvider(available=kb_available)
+            prefetch = kb.prefetch(question, session_id=session_id, turn_id=turn_id)
+            runtime = DSToolRuntime(kb, session_id, turn_id, caller_user_id)
+            state = DSRunState(
+                ds_run_id=ds_run_id,
+                session_id=session_id,
+                turn_id=turn_id,
+                question=question,
+                caller_user_id=caller_user_id,
+                kb=kb,
+                prefetch=prefetch,
+                runtime=runtime,
+                raw_trace={
+                    "ds_run_id": ds_run_id,
+                    "domain": DEFAULT_DOMAIN.to_dict(),
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "caller_user_id": caller_user_id,
+                    "question": question,
+                    "bio": prefetch.bio.to_dict(),
+                    "curated_snapshot": prefetch.curated_snapshot.to_dict(),
+                    "tool_results": [],
+                    "key_findings": [],
+                },
+            )
+            self.runs[ds_run_id] = state
+            return state
+
+    def get_run(self, ds_run_id: str) -> DSRunState | None:
+        with self._lock:
+            return self.runs.get(ds_run_id)
+
+    def require_run(self, ds_run_id: str) -> DSRunState:
+        state = self.get_run(ds_run_id)
+        if state is None:
+            raise KeyError(f"Unknown ds_run_id: {ds_run_id}")
+        return state
+
+    def record_trace(self, ds_run_id: str, final_answer: str | None = None) -> dict[str, Any]:
+        with self._lock:
+            state = self.require_run(ds_run_id)
+            if final_answer:
+                state.set_final_answer(final_answer)
+            return state.trace()
+
+    def hermes_memory_entry(self, ds_run_id: str) -> str:
+        with self._lock:
+            return self.require_run(ds_run_id).hermes_memory_entry()
+
+    def persist_to_hermes_memory(self, ds_run_id: str) -> dict[str, Any]:
+        content = self.hermes_memory_entry(ds_run_id)
+        try:
+            from tools.memory_tool import MemoryStore
+
+            store = MemoryStore()
+            store.load_from_disk()
+            result = store.add("memory", content)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        return result
+
+    def session_search(self, query: str, caller_user_id: str) -> list[SessionSearchResult]:
+        return []
+
+
+def query_plan_from_dict(plan: dict[str, Any]) -> QueryPlan:
+    if not isinstance(plan, dict):
+        plan = {}
+    limit = plan.get("limit", 100)
+    try:
+        limit_int = int(limit)
+    except (TypeError, ValueError):
+        limit_int = 100
+    return QueryPlan(
+        metric=str(plan.get("metric", "")),
+        table=str(plan.get("table", "")),
+        dimensions=tuple(plan.get("dimensions") or ()),
+        filters=dict(plan.get("filters") or {}),
+        time_window=dict(plan.get("time_window") or {}),
+        comparison=plan.get("comparison"),
+        limit=limit_int,
+    )
+
+
+def _tokenize(text: str) -> set[str]:
+    return {part.strip(".,?!:;()[]'\"").lower() for part in text.split() if len(part.strip(".,?!:;()[]'\"")) > 2}
+
+
+def _trace_search_text(trace: dict[str, Any]) -> str:
+    parts = [str(trace.get("question", "")), str(trace.get("approved_final_answer", ""))]
+    for finding in trace.get("key_findings", []):
+        if isinstance(finding, dict):
+            parts.extend(str(value) for value in finding.values())
+    bio = trace.get("bio", {})
+    if isinstance(bio, dict):
+        parts.extend(str(value) for value in bio.values())
+    return " ".join(parts)
+
+
+STORE = DSRuntimeStore()
