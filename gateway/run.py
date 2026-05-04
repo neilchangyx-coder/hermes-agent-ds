@@ -1347,18 +1347,23 @@ class GatewayRunner:
         except Exception:
             command = None
 
-        force_command = bool(getattr(event, "_force_ds_gateway", False))
+        command_args = ""
         if command == DS_GATEWAY_COMMAND:
             try:
-                force_command = bool(event.get_command_args().strip())
+                command_args = event.get_command_args().strip()
             except Exception:
-                force_command = False
+                command_args = ""
+
+        force_command = bool(getattr(event, "_force_ds_gateway", False))
+        if command == DS_GATEWAY_COMMAND:
+            force_command = bool(command_args)
 
         try:
             session_policy = resolve_gateway_ds_session_policy(
                 source=source,
                 user_config=_load_gateway_config(),
                 force_command=force_command,
+                question=command_args,
             )
         except Exception as exc:
             logger.debug("DS session policy resolution failed: %s", exc)

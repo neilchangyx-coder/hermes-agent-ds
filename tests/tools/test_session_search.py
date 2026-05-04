@@ -498,3 +498,114 @@ class TestSessionSearch:
         assert result["count"] == 0
         assert result["results"] == []
         assert result["sessions_searched"] == 0
+
+    def test_generic_recap_query_falls_back_to_recent_same_user_session(self):
+        from unittest.mock import AsyncMock, MagicMock, patch as _patch
+        from tools.session_search_tool import session_search
+
+        mock_db = MagicMock()
+        current_sid = "current_sid"
+        previous_sid = "previous_sid"
+        other_sid = "other_sid"
+
+        mock_db.search_messages.return_value = []
+        mock_db.list_sessions_rich.return_value = [
+            {
+                "id": current_sid,
+                "source": "feishu",
+                "user_id": "ou_demo",
+                "started_at": 1709501000,
+                "last_active": 1709501100,
+                "message_count": 1,
+                "preview": "current recap request",
+                "parent_session_id": None,
+                "model": "gemini-2.5-pro",
+            },
+            {
+                "id": other_sid,
+                "source": "feishu",
+                "user_id": "ou_other",
+                "started_at": 1709500000,
+                "last_active": 1709500100,
+                "message_count": 2,
+                "preview": "someone else",
+                "parent_session_id": None,
+                "model": "gemini-2.5-pro",
+            },
+            {
+                "id": previous_sid,
+                "source": "feishu",
+                "user_id": "ou_demo",
+                "started_at": 1709499000,
+                "last_active": 1709499100,
+                "message_count": 4,
+                "preview": "previous ds run",
+                "parent_session_id": None,
+                "model": "gemini-2.5-pro",
+            },
+        ]
+
+        def _get_session(session_id):
+            sessions = {
+                current_sid: {
+                    "id": current_sid,
+                    "source": "feishu",
+                    "user_id": "ou_demo",
+                    "parent_session_id": None,
+                },
+                previous_sid: {
+                    "id": previous_sid,
+                    "source": "feishu",
+                    "user_id": "ou_demo",
+                    "parent_session_id": None,
+                },
+                other_sid: {
+                    "id": other_sid,
+                    "source": "feishu",
+                    "user_id": "ou_other",
+                    "parent_session_id": None,
+                },
+            }
+            return sessions.get(session_id)
+
+        mock_db.get_session.side_effect = _get_session
+        mock_db.get_messages_as_conversation.side_effect = lambda sid: [
+            {"role": "user", "content": f"history from {sid}"},
+            {"role": "assistant", "content": "analysis result"},
+        ]
+
+        with _patch(
+            "tools.session_search_tool.async_call_llm",
+            new_callable=AsyncMock,
+            side_effect=RuntimeError("no provider"),
+        ):
+            result = json.loads(session_search(
+                query="summarize our previous chat",
+                db=mock_db,
+                current_session_id=current_sid,
+                limit=2,
+            ))
+
+        assert result["success"] is True
+        assert result["mode"] == "recent_recap_fallback"
+        assert result["count"] == 1
+        assert result["results"][0]["session_id"] == previous_sid
+        assert "Raw preview" in result["results"][0]["summary"]
+
+    def test_generic_recap_query_without_current_session_does_not_browse_globally(self):
+        from unittest.mock import MagicMock
+        from tools.session_search_tool import session_search
+
+        mock_db = MagicMock()
+        mock_db.search_messages.return_value = []
+
+        result = json.loads(session_search(
+            query="summarize our previous chat",
+            db=mock_db,
+            current_session_id=None,
+        ))
+
+        assert result["success"] is True
+        assert result["count"] == 0
+        assert result["results"] == []
+        mock_db.list_sessions_rich.assert_not_called()

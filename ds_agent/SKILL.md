@@ -28,14 +28,21 @@ memory and cross-task recall; DS tools own only active-run analysis state.
 1. Use any recalled Hermes memory context already present in the turn. If the
    user references a prior DS run that is not in memory context, call the
    built-in `session_search` tool before starting new analysis.
-2. Call `ds_context_build` before any other DS analysis tool.
-3. Use the user's real question as `question`.
-4. Set `caller_user_id` to a stable human identity. If the platform did not
+2. If the user is asking for a recap or summary of prior DS work and the
+   relevant transcript is already present in conversation history, summarize
+   that history directly. If the loaded history only contains a recap attempt
+   or does not include the substantive earlier DS work, call `session_search`
+   before answering. Do not call `ds_context_build` unless the user also asks
+   for fresh analysis.
+3. Call `ds_context_build` before any other DS analysis tool for fresh
+   analytics questions.
+4. Use the user's real question as `question`.
+5. Set `caller_user_id` to a stable human identity. If the platform did not
    provide one, use `demo.ds@example.com` for prototype runs.
-5. If `ds_context_build` returns no `context_token`, stop and surface the
+6. If `ds_context_build` returns no `context_token`, stop and surface the
    returned `clarify_question` or refusal reason. Do not call SQL tools.
-6. If a token exists, decompose the question into 3-5 sub-questions.
-7. Use `delegate_task` batch mode for child analysts. Each child prompt must
+7. If a token exists, decompose the question into 3-5 sub-questions.
+8. Use `delegate_task` batch mode for child analysts. Each child prompt must
    include:
    - `ds_run_id`
    - `context_token`
@@ -43,14 +50,14 @@ memory and cross-task recall; DS tools own only active-run analysis state.
    - the full BIO
    - the curated snapshot
    - the specific sub-question and expected JSON output
-8. Ask each child to use only DS tools for data access. Children must not invent
+9. Ask each child to use only DS tools for data access. Children must not invent
    rows, SQL, or sources.
-9. Merge child outputs into a final answer with direct answer, BIO, child
+10. Merge child outputs into a final answer with direct answer, BIO, child
    findings, SQL summaries, sources, and caveats.
-10. Call `ds_trace_get` once at the end with the final answer and
+11. Call `ds_trace_get` once at the end with the final answer and
     `persist_to_hermes_memory=true`. It returns a redacted trace,
     `hermes_memory_entry`, and `hermes_memory_result`.
-11. If `hermes_memory_result.success` is false and the run produced durable
+12. If `hermes_memory_result.success` is false and the run produced durable
     domain context, call the built-in `memory` tool yourself:
     `memory(action="add", target="memory", content=<hermes_memory_entry>)`.
     Hermes memory is the only durable memory path for DS runs. Do not use

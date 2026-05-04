@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 from typing import Any, Mapping
 
 
@@ -12,6 +13,11 @@ DEFAULT_DS_CALLER_ID = "demo.ds@example.com"
 DS_GATEWAY_COMMAND = "ds"
 DS_GATEWAY_SESSION_SUFFIX = "ds"
 _FEISHU_PLATFORM_NAMES = {"feishu"}
+_RECAP_QUERY_PATTERNS = (
+    re.compile(r"^(summari[sz]e|recap|review)\s+(our\s+)?(previous|last|recent)\s+(chat|conversation|session)\b"),
+    re.compile(r"^what\s+(were|did)\s+we\s+(working on|do)\s+(last time|recently)\b"),
+    re.compile(r"^(continue|pick up)\b.*\b(where we left off|last time)\b"),
+)
 
 
 def load_local_skill() -> str:
@@ -20,8 +26,43 @@ def load_local_skill() -> str:
     return LOCAL_SKILL_PATH.read_text(encoding="utf-8")
 
 
+def _is_recap_like_question(question: str) -> bool:
+    """Return True when the user is asking to recap prior chat state."""
+
+    normalized = re.sub(r"\s+", " ", str(question or "").strip().lower())
+    if not normalized:
+        return False
+    if normalized in {
+        "last chat",
+        "previous chat",
+        "last conversation",
+        "previous conversation",
+        "previous session",
+        "last session",
+    }:
+        return True
+    return any(pattern.search(normalized) for pattern in _RECAP_QUERY_PATTERNS)
+
+
 def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@example.com") -> str:
     skill = load_local_skill()
+    if _is_recap_like_question(question):
+        invocation_guidance = (
+            "The user is asking for a recap of prior DS work. If the relevant "
+            "turns are already present in conversation history, summarize them "
+            "directly. If the loaded history only contains a recap attempt or "
+            "does not include the substantive earlier DS work, call "
+            "`session_search` to recover the prior session before answering. "
+            "Do not call `ds_context_build` unless the user is also asking for "
+            "fresh analysis."
+        )
+    else:
+        invocation_guidance = (
+            "Run this through the Hermes coordinator pattern described above. "
+            "Use `ds_context_build` first, then `delegate_task` for child analysts, "
+            "then synthesize and call `ds_trace_get` with persist_to_hermes_memory=true "
+            "so durable DS context lands in Hermes global memory."
+        )
     return "\n\n".join(
         [
             "[DS Analysis Agent local skill instructions]",
@@ -30,10 +71,7 @@ def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@exam
             f"caller_user_id: {caller_user_id}",
             f"question: {question}",
             "",
-            "Run this through the Hermes coordinator pattern described above. "
-            "Use `ds_context_build` first, then `delegate_task` for child analysts, "
-            "then synthesize and call `ds_trace_get` with persist_to_hermes_memory=true "
-            "so durable DS context lands in Hermes global memory.",
+            invocation_guidance,
         ]
     )
 
@@ -67,13 +105,15 @@ def resolve_gateway_ds_session_policy(
     source: Any,
     user_config: Mapping[str, Any] | None = None,
     force_command: bool = False,
+    question: str = "",
 ) -> GatewayDSSessionPolicy:
     """Resolve DS session-lane behavior for gateway traffic.
 
     Explicit ``/ds`` invocations get a dedicated DS session lane and start fresh
     on every command so large coordinator prompts do not accumulate in the
-    caller's regular chat transcript. Bound Feishu chats/threads use the same
-    DS lane but stay persistent across turns.
+    caller's regular chat transcript. Recap-style ``/ds`` requests reuse the
+    prior DS lane so the model can summarize the earlier transcript. Bound
+    Feishu chats/threads use the same DS lane but stay persistent across turns.
     """
 
     mode = ""
@@ -89,7 +129,7 @@ def resolve_gateway_ds_session_policy(
         active=True,
         mode=mode,
         session_suffix=DS_GATEWAY_SESSION_SUFFIX,
-        force_new_session=(mode == "command"),
+        force_new_session=(mode == "command" and not _is_recap_like_question(question)),
     )
 
 
@@ -116,6 +156,7 @@ def resolve_gateway_ds_routing(
         source=source,
         user_config=user_config,
         force_command=force_command,
+        question=clean_question,
     )
     if not session_policy.active:
         return GatewayDSRoutingDecision(active=False)

@@ -121,6 +121,25 @@ def test_gateway_ds_session_policy_for_command_starts_fresh_lane():
     assert policy.force_new_session is True
 
 
+def test_gateway_ds_session_policy_for_recap_command_reuses_prior_lane():
+    source = _Source(
+        platform=_Platform("feishu"),
+        chat_id="oc_room_1",
+    )
+
+    policy = resolve_gateway_ds_session_policy(
+        source=source,
+        user_config={},
+        force_command=True,
+        question="summarize our previous chat",
+    )
+
+    assert policy.active
+    assert policy.mode == "command"
+    assert policy.session_suffix == DS_GATEWAY_SESSION_SUFFIX
+    assert policy.force_new_session is False
+
+
 def test_gateway_ds_session_policy_for_bound_chat_is_persistent():
     source = _Source(
         platform=_Platform("feishu"),
@@ -137,6 +156,26 @@ def test_gateway_ds_session_policy_for_bound_chat_is_persistent():
     assert policy.mode == "binding"
     assert policy.session_suffix == DS_GATEWAY_SESSION_SUFFIX
     assert policy.force_new_session is False
+
+
+def test_gateway_ds_recap_command_routes_without_forcing_new_session():
+    source = _Source(
+        platform=_Platform("feishu"),
+        chat_id="oc_room_1",
+        user_id="ou_demo",
+    )
+
+    decision = resolve_gateway_ds_routing(
+        question="summarize our previous chat",
+        source=source,
+        user_config={},
+        force_command=True,
+    )
+
+    assert decision.active
+    assert decision.mode == "command"
+    assert decision.force_new_session is False
+    assert "Do not call `ds_context_build`" in decision.user_message
 
 
 def test_gateway_ds_routing_loads_ds_only_runtime_override():

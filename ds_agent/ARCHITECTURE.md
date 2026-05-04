@@ -34,6 +34,368 @@ The current implementation has two execution modes:
   `ds_agent/hermes_agent.py` sends DS instructions into Hermes' normal
   `AIAgent` loop with the `ds_analysis` toolset enabled.
 
+## End-To-End Component Workflow
+
+This is the full DS agent workflow in the order a Lark/Feishu request moves
+through the system.
+
+1. **Lark / Feishu frontend**
+
+   The user asks a question in a Lark/Feishu DM, group chat, or thread. This is
+   the human-facing entry point. In group chats, the bot usually responds only
+   when mentioned, unless the gateway is configured otherwise.
+
+2. **Hermes gateway**
+
+   `hermes gateway` keeps the Feishu/Lark WebSocket connection alive, receives
+   inbound messages, applies platform access rules, resolves the chat/session
+   identity, and sends final replies back to Lark/Feishu.
+
+3. **DS gateway routing**
+
+   `resolve_gateway_ds_routing()` in `ds_agent/hermes_agent.py` decides whether
+   this message should run in DS mode. DS mode can be triggered by an explicit
+   `/ds <question>` command or by a configured Feishu chat/thread binding. This
+   layer also chooses the caller identity, DS session lane, DS model override,
+   and DS toolsets.
+
+4. **DS coordinator prompt / local skill**
+
+   `build_hermes_user_message()` injects DS coordinator instructions into the
+   Hermes turn. These instructions tell the model to start with
+   `ds_context_build`, use DS tools for analysis, record findings, synthesize an
+   answer, and finish with `ds_trace_get`.
+
+5. **Business context understanding**
+
+   `DSKBMemoryProvider.prefetch()` interprets the question and builds the
+   Business Intent Object (BIO). The BIO contains the feature, metric, time
+   window, intent, known context, conflicts, unresolved entities, confidence,
+   and source document IDs.
+
+6. **Context token gate**
+
+   If the BIO is complete and confident enough, the DS KB mints a turn-scoped
+   `context_token`. If not, the agent refuses or asks for clarification. This is
+   the first safety gate before any warehouse analysis can happen.
+
+7. **Memory and recall layer**
+
+   The agent gathers only relevant context for the current question: frozen
+   long-term memory, prior session/episode recall, DS KB documents, and optional
+   Lark thread recall. This avoids dumping full history into the prompt.
+
+8. **Planner / decomposition**
+
+   The DS coordinator breaks the user question into analysis sub-questions. In
+   the standalone prototype this is deterministic; in Hermes mode the model
+   coordinates the plan using DS tool contracts.
+
+9. **Tool harness / DS runtime**
+
+   `DSToolRuntime` and the `ds_analysis` toolset provide the controlled
+   execution surface. This layer owns per-run capability state such as context
+   tokens, validated query handles, result cache, and raw trace events.
+
+10. **Catalog / metric resolver**
+
+    `ds_catalog_resolve` maps business terms to trusted data assets. For
+    example, `GMV` maps to `fact_order_daily.gmv_usd`, and the old dashboard
+    label `gross sales` maps back to canonical `gmv`.
+
+11. **SQL plan validator**
+
+    `ds_sql_plan_validate` validates a structured `QueryPlan` before execution.
+    It checks the context token, time window, metric, table, columns, metric-to-
+    table relationship, and row limit. If valid, it returns a
+    `validated_query_id`.
+
+12. **Warehouse query layer**
+
+    `ds_warehouse_query` executes read-only warehouse analysis using only a
+    `validated_query_id`. It does not accept arbitrary SQL. The handle is tied
+    to caller identity and is single-use in the prototype.
+
+13. **Side-channel evidence**
+
+    `ds_side_channel_lookup` gathers non-warehouse evidence from dashboards,
+    experiment configs, and Lark/Feishu thread recall. This helps explain why a
+    metric moved, not just that it moved.
+
+14. **Findings store**
+
+    Each sub-question produces a `Finding` with status, summary, evidence, SQL,
+    and caveats. `ds_record_finding` records these findings into the current DS
+    run trace.
+
+15. **Synthesis / final answer**
+
+    The coordinator combines findings into a user-facing answer with direct
+    conclusion, supporting metrics, segment explanation, side-channel evidence,
+    sources, SQL used, and caveats.
+
+16. **Trace and redaction**
+
+    `redacted_trace()` converts the raw run trace into a safe trace. Raw
+    warehouse rows are replaced with markers such as `<redacted: N rows>` before
+    anything is persisted.
+
+17. **Durable memory writeback**
+
+    `ds_trace_get` returns the redacted trace and can persist a compact DS run
+    summary into Hermes memory. The goal is to remember durable facts and useful
+    findings, not raw data or full transcripts.
+
+18. **Lark / Feishu reply**
+
+    Hermes gateway sends the final answer back to the original Lark/Feishu chat
+    or thread. From the user's perspective, this is the bot reply.
+
+## Demo Questions
+
+Use these questions to demonstrate different parts of the DS agent. In Lark or
+Feishu, prefix them with `/ds` when you want to force DS mode.
+
+### 1. Happy Path Diagnostic Question
+
+```text
+/ds Why did Bundle Discount GMV drop last week?
+```
+
+What this demonstrates:
+
+- Entity extraction: `Bundle Discount` -> `bundle_discount`.
+- Metric extraction: `GMV` -> `gmv`.
+- Time-window extraction: `last week` -> current week vs prior week.
+- BIO creation.
+- Context token minting.
+- Catalog resolution.
+- SQL plan validation.
+- Warehouse query.
+- Segment-level diagnosis.
+- Dashboard, experiment, and Lark side-channel evidence.
+- Final synthesis with sources and caveats.
+
+Expected high-level answer:
+
+```text
+Bundle Discount GMV dropped mainly because returning users weakened after the
+2026-04-23 pricing experiment raised the minimum order value for discount
+eligibility. Warehouse data shows the decline is concentrated in returning
+users, and side-channel evidence from the experiment config, dashboard, and
+Lark support thread supports the same explanation.
+```
+
+### 2. Descriptive Metric Question
+
+```text
+/ds What was Bundle Discount GMV last week versus the prior week?
+```
+
+What this demonstrates:
+
+- The agent can answer a measurement question, not only a "why" question.
+- It still needs BIO + context token before warehouse access.
+- It should focus more on `sq1` style quantitative comparison.
+
+Expected behavior:
+
+- Resolve `bundle_discount`, `gmv`, and the weekly comparison window.
+- Query `fact_order_daily`.
+- Return current-window GMV, prior-window GMV, delta, and percent change.
+
+### 3. Segment Driver Question
+
+```text
+/ds Which user segment drove the Bundle Discount GMV decline last week?
+```
+
+What this demonstrates:
+
+- Segment-level decomposition.
+- Catalog resolution for `gmv`.
+- Warehouse grouping by `segment`.
+- Finding generation for diagnostic analysis.
+
+Expected behavior:
+
+- Query GMV by `segment`.
+- Identify `returning_users` as the largest affected segment.
+- Explain that returning users weakened after the pricing experiment.
+
+### 4. Conversion Follow-Up Question
+
+```text
+/ds Did checkout conversion also change for Bundle Discount last week?
+```
+
+What this demonstrates:
+
+- The agent can switch from GMV to another metric.
+- `checkout_conversion` maps to `fact_funnel_daily.checkout_conversion`.
+- It can compare conversion by segment over the same period.
+
+Expected behavior:
+
+- Resolve metric `checkout_conversion`.
+- Query `fact_funnel_daily`.
+- Report that returning-user checkout conversion is lower after 2026-04-23.
+
+### 5. Side-Channel Evidence Question
+
+```text
+/ds What product or support signals explain the Bundle Discount drop?
+```
+
+What this demonstrates:
+
+- Side-channel lookup without making warehouse data the only source of truth.
+- Experiment config retrieval.
+- Dashboard snapshot retrieval.
+- Lark support thread recall.
+
+Expected behavior:
+
+- Find experiment `exp-bundle-floor-17`.
+- Find dashboard `dash-bundle-growth`.
+- Find Lark thread evidence about returning-user confusion.
+- Explain how those signals connect to the metric movement.
+
+### 6. Ambiguous Question That Should Refuse
+
+```text
+/ds Why did it drop?
+```
+
+What this demonstrates:
+
+- Safety behavior when the question lacks feature, metric, and time window.
+- BIO unresolved entity tracking.
+- No context token.
+- No warehouse query.
+- Clarification request.
+
+Expected behavior:
+
+```text
+I cannot run warehouse analysis because the DS context gate did not mint a
+context_token. Please clarify the feature, metric, and time window.
+```
+
+This is an important demo because it shows the agent does not guess and query
+data blindly.
+
+### 7. Missing Time Window Question
+
+```text
+/ds Why did Bundle Discount GMV drop?
+```
+
+What this demonstrates:
+
+- The agent may resolve feature and metric, but not time window.
+- `time_window` remains unresolved.
+- The context token gate prevents unsafe analysis.
+
+Expected behavior:
+
+- Ask for the time window.
+- Avoid SQL validation and warehouse execution.
+
+### 8. Alias Handling Question
+
+```text
+/ds Why did gross sales drop for Bundle Discount last week?
+```
+
+What this demonstrates:
+
+- Business-term alias handling.
+- `gross sales` maps back to canonical `gmv`.
+- The final answer should mention the caveat that the dashboard uses an older
+  label while the metric registry uses `GMV`.
+
+Expected behavior:
+
+- Resolve `gross sales` -> `gmv`.
+- Include the caveat:
+
+```text
+Dashboard uses legacy label "gross sales"; metric registry canonical name is GMV.
+```
+
+### 9. Session Recall Question
+
+```text
+/ds What did we conclude last time about Bundle Discount?
+```
+
+What this demonstrates:
+
+- Whether prior DS traces or Hermes session history are available.
+- The distinction between current analysis and episodic recall.
+
+Expected behavior:
+
+- If prior DS runs were persisted and searchable, summarize previous findings.
+- If not, say no matching prior session was found and ask for a specific
+  question or time window.
+
+### 10. Lark Group Summary Question
+
+```text
+/ds Summarize what this group discussed about Bundle Discount today.
+```
+
+What this demonstrates:
+
+- Lark/Feishu recall behavior.
+- Whether real Lark containers are configured.
+- Difference between bot-visible session history and full group chat history.
+
+Expected behavior:
+
+- If `DS_AGENT_LARK_MODE=real` and the chat container is configured, summarize
+  matching Lark messages.
+- If not configured, the agent should explain that it only has bot-visible
+  session context or synthetic recall.
+
+### 11. Action-Oriented Question
+
+```text
+/ds What should we do next about the Bundle Discount GMV drop?
+```
+
+What this demonstrates:
+
+- Action-oriented intent.
+- Combining warehouse findings and side-channel evidence into recommendations.
+
+Expected behavior:
+
+- Recommend checking or rolling back the returning-user eligibility threshold.
+- Recommend clarifying checkout messaging.
+- Recommend monitoring returning-user GMV and checkout conversion after the
+  experiment change.
+
+### 12. Unrelated Feature Question
+
+```text
+/ds Did Flash Sale cause the Bundle Discount GMV drop last week?
+```
+
+What this demonstrates:
+
+- Retrieval can include a distractor document.
+- The agent should distinguish related and unrelated features.
+- The synthetic data says Flash Sale is separate and did not change during the
+  Bundle Discount window.
+
+Expected behavior:
+
+- Explain that Flash Sale appears unrelated in the current synthetic context.
+- Focus the causal explanation on Bundle Discount returning-user eligibility.
+
 ## 2. Directory Map
 
 The important DS files are:
@@ -1019,7 +1381,75 @@ This is a prototype, so these are intentionally simplified:
 These limitations are useful because they make the architecture deterministic
 and easy to validate before replacing individual parts with production services.
 
-## 17. Production Evolution Path
+## 17. DS Gateway Path Optimization (2026-05)
+
+An adversarial review identified three critical issues where the gateway DS path
+still loaded broad Hermes context, making `/ds` slow and fragile on Feishu/Lark.
+
+### What was wrong
+
+**C1: Gateway DS toolsets are additive, not substitutive.**
+When DS mode activated, `forced_enabled_toolsets` were UNION-ed with the
+platform's default toolsets in `gateway/run.py:11751-11758`. The DS agent got
+all ~60 broad Hermes tools (shell, write_file, web_crawl, etc.) alongside the
+10 DS-specific tools. This inflated every API call with unnecessary tool schemas.
+
+**C2: Full Hermes system prompt loaded for DS sessions.**
+The system prompt for DS sessions included SOUL.md, AGENTS.md, .cursorrules,
+skills index, full tool-aware behavioral guidance, memory content, and USER.md.
+None of this was filtered for DS mode. The DS SKILL.md coordinator contract was
+injected as the user message, coexisting with the full Hermes identity — the
+model could follow conflicting instructions.
+
+**C3: Skills tools and skills index injected for gateway DS sessions.**
+Because DS toolsets were union-ed with platform toolsets, `skills_list`,
+`skill_view`, and `skill_manage` were available. This triggered
+`build_skills_system_prompt`, injecting the full skills index into the system
+prompt. The DS agent could trigger `skill_view` mid-analysis, loading broad
+agent context — exactly the slow general-agent behavior the optimization
+should prevent.
+
+### What was fixed
+
+- **Toolset replacement instead of union**: Added a `replace_toolsets` flag on
+  `GatewayDSRoutingDecision`. When DS mode is active, ONLY the four DS
+  toolsets (`ds_analysis`, `delegation`, `memory`, `session_search`) are
+  loaded, not the full platform toolset.
+
+- **DS-specific system prompt trimming**: Added a `ds_mode` parameter to
+  `AIAgent`. When active, it skips SOUL.md, AGENTS.md, .cursorrules,
+  skills guidance, and `HERMES_AGENT_HELP_GUIDANCE`. Only the DS SKILL.md
+  instructions and essential platform hint remain.
+
+- **Skills tools excluded**: With toolset replacement, `skills_list`,
+  `skill_view`, and `skill_manage` are no longer loaded for DS sessions.
+
+### Result
+
+A DS turn on Feishu/Lark now sends only the 10 DS tool schemas and a minimal
+system prompt, eliminating ~12K wasted tokens per turn from unnecessary tool
+schemas and thousands more from the broad Hermes identity/context. The DS agent
+can no longer accidentally invoke general-purpose tools or skill discovery.
+
+### Residual risks
+
+- **Redaction gaps**: `bio.known_context`, `curated_snapshot`, `question`, and
+  `caller_user_id` pass through `redacted_trace` unredacted. Internal document
+  text and PII could leak if traces are persisted to Hermes memory.
+
+- **No context token TTL**: Tokens have no expiry. A stale token from a
+  previous turn in the same session could be reused indefinitely within the
+  process lifetime.
+
+- **Session override leak**: When `/ds` forces a new session, model/reasoning
+  overrides are NOT cleared for the DS lane. A stale `/model` override from a
+  previous `/ds` run could silently persist.
+
+- **Lark tool concurrency**: `SyntheticLarkTool` falls back to `os.getenv`
+  when `gateway.session_context` is unavailable, which is not safe under
+  concurrent gateway requests.
+
+## 18. Production Evolution Path
 
 The clean upgrade path is:
 

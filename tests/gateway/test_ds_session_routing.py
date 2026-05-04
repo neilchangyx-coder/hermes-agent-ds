@@ -66,6 +66,17 @@ def test_apply_ds_session_routing_marks_explicit_ds_command(monkeypatch):
     assert getattr(event, "_force_new_gateway_session", False) is True
 
 
+def test_apply_ds_session_routing_keeps_recap_command_on_prior_ds_lane(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    runner = _make_runner()
+    event = _make_event("/ds summarize our previous chat")
+
+    runner._apply_ds_session_routing(event, event.source)
+
+    assert getattr(event.source, "_session_key_suffix", "") == "ds"
+    assert getattr(event, "_force_new_gateway_session", False) is False
+
+
 def test_apply_ds_session_routing_marks_bound_feishu_chat(monkeypatch):
     monkeypatch.setattr(
         gateway_run,
