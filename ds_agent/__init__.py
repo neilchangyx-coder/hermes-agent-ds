@@ -5,6 +5,6 @@ assets used by the Hermes-facing wrappers.
 """
 
 from ds_agent.ds_agent import DSAgentPrototype
+from ds_agent.memory_factory import DSMemoryFactory
 
-__all__ = ["DSAgentPrototype"]
-
+__all__ = ["DSAgentPrototype", "DSMemoryFactory"]

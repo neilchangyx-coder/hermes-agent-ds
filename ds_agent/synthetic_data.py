@@ -212,3 +212,69 @@ EXPERIMENTS: dict[str, dict[str, object]] = {
     }
 }
 
+
+LARK_THREADS: dict[str, dict[str, object]] = {
+    "bundle-apr24": {
+        "thread_id": "bundle-apr24",
+        "title": "Bundle discount complaint spike",
+        "feature": "bundle_discount",
+        "updated_at": "2026-04-24",
+        "participants": ("support-ops", "pricing-growth", "checkout-pm"),
+        "summary": "Support saw returning-user confusion after exp-bundle-floor-17 launched.",
+        "source_url": "fake://lark/thread/bundle-apr24",
+        "messages": (
+            {
+                "author": "support-ops",
+                "sent_at": "2026-04-24T09:12:00Z",
+                "text": "Seeing a spike in returning-user complaints about bundle discount eligibility messaging.",
+            },
+            {
+                "author": "pricing-growth",
+                "sent_at": "2026-04-24T09:18:00Z",
+                "text": "This started after exp-bundle-floor-17 raised the minimum order value threshold yesterday.",
+            },
+            {
+                "author": "checkout-pm",
+                "sent_at": "2026-04-24T09:31:00Z",
+                "text": "Checkout conversion is also down for returning users; we should compare this with the warehouse read.",
+            },
+        ),
+    },
+    "bundle-apr26": {
+        "thread_id": "bundle-apr26",
+        "title": "Checkout confusion follow-up",
+        "feature": "bundle_discount",
+        "updated_at": "2026-04-26",
+        "participants": ("support-ops", "growth-analytics"),
+        "summary": "Support confirmed the complaint spike persisted through the weekend for returning users.",
+        "source_url": "fake://lark/thread/bundle-apr26",
+        "messages": (
+            {
+                "author": "support-ops",
+                "sent_at": "2026-04-26T14:03:00Z",
+                "text": "Complaint volume stayed elevated through Sunday, mostly from returning users expecting the old threshold.",
+            },
+            {
+                "author": "growth-analytics",
+                "sent_at": "2026-04-26T14:15:00Z",
+                "text": "Dashboard still points to returning-users as the primary variance driver.",
+            },
+        ),
+    },
+    "flash-sale-apr25": {
+        "thread_id": "flash-sale-apr25",
+        "title": "Flash sale routine update",
+        "feature": "flash_sale",
+        "updated_at": "2026-04-25",
+        "participants": ("growth",),
+        "summary": "No notable issues for flash sale this week.",
+        "source_url": "fake://lark/thread/flash-sale-apr25",
+        "messages": (
+            {
+                "author": "growth",
+                "sent_at": "2026-04-25T11:00:00Z",
+                "text": "Flash sale is stable and unrelated to bundle discount performance this week.",
+            },
+        ),
+    },
+}

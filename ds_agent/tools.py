@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
 
-from ds_agent.domain import DEFAULT_DOMAIN
+from ds_agent.lark_tool import SyntheticLarkTool
 from ds_agent.memory import DSKBMemoryProvider
 from ds_agent.models import QueryPlan, ToolResult, ValidatedQuery
 from ds_agent.synthetic_data import DASHBOARDS, EXPERIMENTS, METRICS, TABLE_SCHEMAS, WAREHOUSE_TABLES
@@ -21,6 +21,7 @@ class DSToolRuntime:
     session_id: str
     turn_id: str
     caller_user_id: str | None
+    lark_tool: SyntheticLarkTool = field(default_factory=SyntheticLarkTool)
     validated_queries: dict[str, ValidatedQuery] = field(default_factory=dict)
     result_cache: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
 
@@ -130,20 +131,11 @@ class DSToolRuntime:
         return ToolResult(ok=True, data=dict(experiment))
 
     def lark_search_thread(self, feature: str, after: str | None = None) -> ToolResult:
-        if feature != DEFAULT_DOMAIN.default_feature:
-            return ToolResult(ok=True, data={"threads": []})
-        return ToolResult(
-            ok=True,
-            data={
-                "threads": [
-                    {
-                        "thread_id": "bundle-apr24",
-                        "source_url": "fake://lark/thread/bundle-apr24",
-                        "after": after,
-                        "summary": "Support saw returning-user confusion after exp-bundle-floor-17 launched.",
-                    }
-                ]
-            },
+        return self.lark_tool.search_threads(
+            query=f"{feature} returning users experiment support",
+            feature=feature,
+            after=after,
+            limit=5,
         )
 
     def _compile_sql(self, plan: QueryPlan, metric_column: str) -> str:
@@ -246,6 +238,10 @@ def redacted_trace(raw_trace: dict[str, Any]) -> dict[str, Any]:
     redacted["tool_results"] = tool_results
     redacted["key_findings"] = sanitize_for_memory(redacted.get("key_findings", []))
     redacted["approved_final_answer"] = sanitize_for_memory(redacted.get("approved_final_answer", ""))
+    redacted["reasoning_details"] = sanitize_for_memory(redacted.get("reasoning_details", []))
+    redacted["memory_flush_notes"] = sanitize_for_memory(redacted.get("memory_flush_notes", []))
+    redacted["external_recall_block"] = sanitize_for_memory(redacted.get("external_recall_block", ""))
+    redacted["frozen_memory_snapshot"] = sanitize_for_memory(redacted.get("frozen_memory_snapshot", {}))
     redacted["trace_id"] = "trace_" + uuid4().hex[:12]
     redacted["trace_created_at"] = datetime.now(timezone.utc).isoformat()
     redacted["retention_days"] = 30

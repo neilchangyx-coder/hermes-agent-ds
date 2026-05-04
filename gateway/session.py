@@ -12,6 +12,7 @@ import hashlib
 import logging
 import os
 import json
+import re
 import threading
 import uuid
 from pathlib import Path
@@ -52,6 +53,18 @@ def _hash_chat_id(value: str) -> str:
         prefix = value[:colon]
         return f"{prefix}:{_hash_id(value[colon + 1:])}"
     return _hash_id(value)
+
+
+def _normalize_session_key_suffix(source: Any) -> str:
+    """Return a sanitized session-key suffix from optional source metadata."""
+
+    raw = getattr(source, "session_key_suffix", None)
+    if raw in (None, ""):
+        raw = getattr(source, "_session_key_suffix", None)
+    if raw in (None, ""):
+        return ""
+    suffix = re.sub(r"[^a-z0-9_-]+", "-", str(raw).strip().lower()).strip("-_")
+    return suffix
 
 
 from .config import (
@@ -620,6 +633,7 @@ def build_session_key(
       - Without identifiers, messages fall back to one session per platform/chat_type.
     """
     platform = source.platform.value
+    session_suffix = _normalize_session_key_suffix(source)
     if source.chat_type == "dm":
         dm_chat_id = source.chat_id
         if source.platform == Platform.WHATSAPP:
@@ -627,11 +641,16 @@ def build_session_key(
 
         if dm_chat_id:
             if source.thread_id:
-                return f"agent:main:{platform}:dm:{dm_chat_id}:{source.thread_id}"
-            return f"agent:main:{platform}:dm:{dm_chat_id}"
-        if source.thread_id:
-            return f"agent:main:{platform}:dm:{source.thread_id}"
-        return f"agent:main:{platform}:dm"
+                session_key = f"agent:main:{platform}:dm:{dm_chat_id}:{source.thread_id}"
+            else:
+                session_key = f"agent:main:{platform}:dm:{dm_chat_id}"
+        elif source.thread_id:
+            session_key = f"agent:main:{platform}:dm:{source.thread_id}"
+        else:
+            session_key = f"agent:main:{platform}:dm"
+        if session_suffix:
+            session_key = f"{session_key}:{session_suffix}"
+        return session_key
 
     participant_id = source.user_id_alt or source.user_id
     if participant_id and source.platform == Platform.WHATSAPP:
@@ -656,7 +675,10 @@ def build_session_key(
     if isolate_user and participant_id:
         key_parts.append(str(participant_id))
 
-    return ":".join(key_parts)
+    session_key = ":".join(key_parts)
+    if session_suffix:
+        session_key = f"{session_key}:{session_suffix}"
+    return session_key
 
 
 class SessionStore:

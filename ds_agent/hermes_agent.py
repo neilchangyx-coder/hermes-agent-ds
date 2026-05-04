@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 
 LOCAL_SKILL_PATH = Path(__file__).with_name("SKILL.md")
 DEFAULT_HERMES_TOOLSETS = ["ds_analysis", "delegation", "memory", "session_search"]
+DEFAULT_DS_CALLER_ID = "demo.ds@example.com"
+DS_GATEWAY_COMMAND = "ds"
+DS_GATEWAY_SESSION_SUFFIX = "ds"
+_FEISHU_PLATFORM_NAMES = {"feishu"}
 
 
 def load_local_skill() -> str:
@@ -31,6 +36,251 @@ def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@exam
             "so durable DS context lands in Hermes global memory.",
         ]
     )
+
+
+@dataclass(frozen=True)
+class GatewayDSRoutingDecision:
+    active: bool
+    mode: str = ""
+    question: str = ""
+    caller_user_id: str = DEFAULT_DS_CALLER_ID
+    user_message: str = ""
+    enabled_toolsets: tuple[str, ...] = ()
+    session_suffix: str = ""
+    force_new_session: bool = False
+    model: str = ""
+    runtime_overrides: dict[str, Any] | None = None
+    request_overrides: dict[str, Any] | None = None
+    max_tokens: int | None = None
+
+
+@dataclass(frozen=True)
+class GatewayDSSessionPolicy:
+    active: bool
+    mode: str = ""
+    session_suffix: str = ""
+    force_new_session: bool = False
+
+
+def resolve_gateway_ds_session_policy(
+    *,
+    source: Any,
+    user_config: Mapping[str, Any] | None = None,
+    force_command: bool = False,
+) -> GatewayDSSessionPolicy:
+    """Resolve DS session-lane behavior for gateway traffic.
+
+    Explicit ``/ds`` invocations get a dedicated DS session lane and start fresh
+    on every command so large coordinator prompts do not accumulate in the
+    caller's regular chat transcript. Bound Feishu chats/threads use the same
+    DS lane but stay persistent across turns.
+    """
+
+    mode = ""
+    if force_command:
+        mode = "command"
+    elif _is_feishu_ds_bound_source(source, user_config):
+        mode = "binding"
+
+    if not mode:
+        return GatewayDSSessionPolicy(active=False)
+
+    return GatewayDSSessionPolicy(
+        active=True,
+        mode=mode,
+        session_suffix=DS_GATEWAY_SESSION_SUFFIX,
+        force_new_session=(mode == "command"),
+    )
+
+
+def resolve_gateway_ds_routing(
+    *,
+    question: str,
+    source: Any,
+    user_config: Mapping[str, Any] | None = None,
+    force_command: bool = False,
+) -> GatewayDSRoutingDecision:
+    """Resolve whether a gateway message should be routed through DS mode.
+
+    Two activation paths are supported:
+
+    - explicit `/ds <question>` command -> ``force_command=True``
+    - Feishu/Lark chat or thread bindings via config / env
+    """
+
+    clean_question = str(question or "").strip()
+    if not clean_question:
+        return GatewayDSRoutingDecision(active=False)
+
+    session_policy = resolve_gateway_ds_session_policy(
+        source=source,
+        user_config=user_config,
+        force_command=force_command,
+    )
+    if not session_policy.active:
+        return GatewayDSRoutingDecision(active=False)
+
+    caller_user_id = resolve_ds_caller_user_id(source)
+    runtime_config = _load_gateway_ds_runtime_config(user_config)
+    return GatewayDSRoutingDecision(
+        active=True,
+        mode=session_policy.mode,
+        question=clean_question,
+        caller_user_id=caller_user_id,
+        user_message=build_hermes_user_message(clean_question, caller_user_id=caller_user_id),
+        enabled_toolsets=tuple(DEFAULT_HERMES_TOOLSETS),
+        session_suffix=session_policy.session_suffix,
+        force_new_session=session_policy.force_new_session,
+        model=runtime_config.get("model", ""),
+        runtime_overrides=runtime_config.get("runtime_overrides") or None,
+        request_overrides=runtime_config.get("request_overrides") or None,
+        max_tokens=runtime_config.get("max_tokens"),
+    )
+
+
+def resolve_ds_caller_user_id(source: Any) -> str:
+    """Pick the most stable human identifier available from the gateway source."""
+
+    for attr in ("user_id_alt", "user_id", "user_name"):
+        value = str(getattr(source, attr, "") or "").strip()
+        if value:
+            return value
+    return DEFAULT_DS_CALLER_ID
+
+
+def _is_feishu_ds_bound_source(source: Any, user_config: Mapping[str, Any] | None) -> bool:
+    platform = str(getattr(getattr(source, "platform", None), "value", getattr(source, "platform", "")) or "").lower()
+    if platform not in _FEISHU_PLATFORM_NAMES:
+        return False
+
+    chat_id = str(getattr(source, "chat_id", "") or "").strip()
+    thread_id = str(getattr(source, "thread_id", "") or "").strip()
+    for binding_type, binding_id in _load_feishu_ds_bindings(user_config):
+        if binding_type == "chat" and chat_id and chat_id == binding_id:
+            return True
+        if binding_type == "thread" and thread_id and thread_id == binding_id:
+            return True
+    return False
+
+
+def _load_feishu_ds_bindings(user_config: Mapping[str, Any] | None) -> list[tuple[str, str]]:
+    bindings: list[tuple[str, str]] = []
+    feishu_cfg = {}
+    if isinstance(user_config, Mapping):
+        candidate = user_config.get("feishu") or {}
+        if isinstance(candidate, Mapping):
+            feishu_cfg = candidate
+
+    for raw in _normalize_bindings_value(feishu_cfg.get("ds_bindings")):
+        parsed = _parse_binding(raw)
+        if parsed:
+            bindings.append(parsed)
+
+    for raw in _split_csv_env("FEISHU_DS_BINDINGS"):
+        parsed = _parse_binding(raw)
+        if parsed:
+            bindings.append(parsed)
+
+    for raw in _normalize_bindings_value(feishu_cfg.get("ds_chat_ids")):
+        parsed = _parse_binding(f"chat:{raw}")
+        if parsed:
+            bindings.append(parsed)
+    for raw in _split_csv_env("FEISHU_DS_CHAT_IDS"):
+        parsed = _parse_binding(f"chat:{raw}")
+        if parsed:
+            bindings.append(parsed)
+
+    for raw in _normalize_bindings_value(feishu_cfg.get("ds_thread_ids")):
+        parsed = _parse_binding(f"thread:{raw}")
+        if parsed:
+            bindings.append(parsed)
+    for raw in _split_csv_env("FEISHU_DS_THREAD_IDS"):
+        parsed = _parse_binding(f"thread:{raw}")
+        if parsed:
+            bindings.append(parsed)
+
+    deduped: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for binding in bindings:
+        if binding in seen:
+            continue
+        seen.add(binding)
+        deduped.append(binding)
+    return deduped
+
+
+def _normalize_bindings_value(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [item.strip() for item in value.split(",") if item.strip()]
+    if isinstance(value, (list, tuple, set)):
+        return [str(item).strip() for item in value if str(item).strip()]
+    return []
+
+
+def _split_csv_env(name: str) -> list[str]:
+    raw = os.getenv(name, "")
+    if not raw.strip():
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def _parse_binding(raw: str) -> tuple[str, str] | None:
+    item = str(raw or "").strip()
+    if not item:
+        return None
+    if ":" not in item:
+        return ("chat", item)
+    binding_type, binding_id = item.split(":", 1)
+    binding_type = binding_type.strip().lower()
+    binding_id = binding_id.strip()
+    if binding_type not in {"chat", "thread"} or not binding_id:
+        return None
+    return (binding_type, binding_id)
+
+
+def _load_gateway_ds_runtime_config(user_config: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Read optional DS-only gateway runtime overrides from config."""
+
+    ds_cfg: Mapping[str, Any] = {}
+    if isinstance(user_config, Mapping):
+        candidate = user_config.get("ds_agent") or {}
+        if isinstance(candidate, Mapping):
+            ds_cfg = candidate
+
+    raw_runtime = ds_cfg.get("gateway_model") or ds_cfg.get("gateway_runtime") or {}
+    if not isinstance(raw_runtime, Mapping):
+        return {}
+
+    model = str(raw_runtime.get("model") or raw_runtime.get("default") or "").strip()
+    runtime_overrides: dict[str, Any] = {}
+    for key in ("provider", "base_url", "api_mode", "api_key"):
+        value = raw_runtime.get(key)
+        if value is None:
+            continue
+        value = str(value).strip()
+        if value:
+            runtime_overrides[key] = value
+
+    max_tokens = None
+    raw_max_tokens = raw_runtime.get("max_tokens")
+    if raw_max_tokens is not None:
+        try:
+            parsed = int(raw_max_tokens)
+            if parsed > 0:
+                max_tokens = parsed
+        except (TypeError, ValueError):
+            max_tokens = None
+
+    request_overrides = raw_runtime.get("request_overrides")
+    if not isinstance(request_overrides, Mapping):
+        request_overrides = {}
+
+    return {
+        "model": model,
+        "runtime_overrides": runtime_overrides,
+        "request_overrides": dict(request_overrides),
+        "max_tokens": max_tokens,
+    }
 
 
 @dataclass

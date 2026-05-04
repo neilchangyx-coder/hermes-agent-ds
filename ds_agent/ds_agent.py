@@ -4,58 +4,51 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 from ds_agent.memory import DSKBMemoryProvider
+from ds_agent.memory_factory import DSMemoryFactory, WorkingMemoryEnvelope
 from ds_agent.models import AgentRun, BusinessIntentObject, Finding, SessionSearchResult, SubQuestion
 from ds_agent.tools import DSToolRuntime, build_plan, redacted_trace
 
 
 @dataclass
-class PrototypeSessionMemory:
-    """In-memory episodic store with DS trace redaction already applied."""
-
-    traces: list[dict[str, object]] = field(default_factory=list)
-
-    def sync_turn(self, trace: dict[str, object]) -> None:
-        self.traces.append(trace)
-
-    def session_search(self, query: str, caller_user_id: str) -> list[SessionSearchResult]:
-        query_tokens = _tokenize(query)
-        results: list[SessionSearchResult] = []
-        for trace in self.traces:
-            if trace.get("caller_user_id") != caller_user_id:
-                continue
-            searchable = _trace_search_text(trace)
-            score = len(query_tokens & _tokenize(searchable))
-            if score == 0:
-                continue
-            findings = [
-                str(item.get("summary", ""))
-                for item in trace.get("key_findings", [])
-                if isinstance(item, dict) and item.get("summary")
-            ]
-            results.append(
-                SessionSearchResult(
-                    trace_id=str(trace.get("trace_id", "")),
-                    question=str(trace.get("question", "")),
-                    caller_user_id=str(trace.get("caller_user_id", "")),
-                    timestamp=str(trace.get("trace_created_at", trace.get("turn_id", ""))),
-                    key_findings=findings,
-                    score=score,
-                )
-            )
-        return sorted(results, key=lambda item: (-item.score, item.timestamp))
-
-
-@dataclass
 class DSAgentPrototype:
-    """Deterministic DS Analysis Agent used before full Hermes orchestration."""
+    """Standalone DS Analysis Agent with a Hermes-style memory factory."""
 
     kb: DSKBMemoryProvider = field(default_factory=DSKBMemoryProvider)
-    memory: PrototypeSessionMemory = field(default_factory=PrototypeSessionMemory)
+    memory_factory: DSMemoryFactory = field(default_factory=DSMemoryFactory)
+    current_session_id: str | None = field(default=None, init=False)
+
+    @property
+    def memory(self) -> DSMemoryFactory:
+        """Backward-compatible alias for callers expecting ``agent.memory``."""
+
+        return self.memory_factory
+
+    def ensure_session(self) -> str:
+        """Return the active standalone session, creating one if needed."""
+
+        if not self.current_session_id:
+            return self.new_session()
+        return self.current_session_id
+
+    def new_session(self) -> str:
+        """Start a new standalone DS session and freeze a fresh memory snapshot."""
+
+        self.current_session_id = f"ds_sess_{uuid4().hex[:8]}"
+        self.memory_factory.start_session(self.current_session_id)
+        return self.current_session_id
 
     def answer(self, question: str, caller_user_id: str | None = "demo.ds@example.com") -> AgentRun:
-        session_id = f"ds_sess_{uuid4().hex[:8]}"
+        session_id = self.ensure_session()
         turn_id = f"turn_{uuid4().hex[:8]}"
+        caller = caller_user_id or ""
         prefetch = self.kb.prefetch(question, session_id=session_id, turn_id=turn_id)
+        working_memory = self.memory_factory.begin_turn(
+            session_id=session_id,
+            turn_id=turn_id,
+            caller_user_id=caller,
+            question=question,
+            prefetch=prefetch,
+        )
         raw_trace: dict[str, object] = {
             "session_id": session_id,
             "turn_id": turn_id,
@@ -64,31 +57,110 @@ class DSAgentPrototype:
             "bio": prefetch.bio.to_dict(),
             "curated_snapshot": prefetch.curated_snapshot.to_dict(),
             "tool_results": [],
+            "frozen_memory_snapshot": working_memory.frozen_memory_snapshot.to_dict(),
+            "external_recall_block": working_memory.external_recall_block,
         }
 
         if not prefetch.context_token:
+            working_memory.add_reasoning("Aborting analysis because the DS context gate did not mint a context token.")
             final = self._format_refusal(prefetch.bio, prefetch.clarify_question)
+            raw_trace["approved_final_answer"] = final
+            raw_trace["reasoning_details"] = list(working_memory.reasoning_details)
             trace = redacted_trace(raw_trace)
-            self.memory.sync_turn(trace)
-            return AgentRun(session_id, turn_id, caller_user_id or "", question, prefetch.bio, prefetch.curated_snapshot, [], final, trace)
+            memory_flush_notes = self.memory_factory.sync_turn(
+                trace=trace,
+                session_id=session_id,
+                turn_id=turn_id,
+                caller_user_id=caller,
+                question=question,
+                final_answer=final,
+                reasoning_details=list(working_memory.reasoning_details),
+                tool_results=[],
+                key_findings=[],
+                bio=prefetch.bio,
+                curated_snapshot=prefetch.curated_snapshot,
+            )
+            return AgentRun(
+                session_id,
+                turn_id,
+                caller,
+                question,
+                prefetch.bio,
+                prefetch.curated_snapshot,
+                [],
+                final,
+                trace,
+                reasoning_details=list(working_memory.reasoning_details),
+                memory_flush_notes=memory_flush_notes,
+                frozen_memory_snapshot=working_memory.frozen_memory_snapshot.to_dict(),
+                external_recall_block=working_memory.external_recall_block,
+            )
 
-        runtime = DSToolRuntime(self.kb, session_id, turn_id, caller_user_id)
+        runtime = DSToolRuntime(
+            self.kb,
+            session_id,
+            turn_id,
+            caller_user_id,
+            lark_tool=self.memory_factory.lark_tool,
+        )
         sub_questions = self._decompose(question, prefetch.bio)
         findings: list[Finding] = []
         for sub_question in sub_questions:
-            finding, tool_events = self._execute_sub_question(sub_question, prefetch.bio, prefetch.context_token.token, runtime)
+            finding, tool_events = self._execute_sub_question(
+                sub_question,
+                prefetch.bio,
+                prefetch.context_token.token,
+                runtime,
+                working_memory,
+            )
             findings.append(finding)
             raw_trace["tool_results"].extend(tool_events)  # type: ignore[union-attr]
 
         final = self._synthesize(question, prefetch.bio, findings)
         raw_trace["key_findings"] = [self._finding_trace_item(finding) for finding in findings]
         raw_trace["approved_final_answer"] = final
+        raw_trace["reasoning_details"] = list(working_memory.reasoning_details)
         trace = redacted_trace(raw_trace)
-        self.memory.sync_turn(trace)
-        return AgentRun(session_id, turn_id, caller_user_id or "", question, prefetch.bio, prefetch.curated_snapshot, findings, final, trace)
+        memory_flush_notes = self.memory_factory.sync_turn(
+            trace=trace,
+            session_id=session_id,
+            turn_id=turn_id,
+            caller_user_id=caller,
+            question=question,
+            final_answer=final,
+            reasoning_details=list(working_memory.reasoning_details),
+            tool_results=list(raw_trace["tool_results"]),  # type: ignore[arg-type]
+            key_findings=list(raw_trace["key_findings"]),  # type: ignore[arg-type]
+            bio=prefetch.bio,
+            curated_snapshot=prefetch.curated_snapshot,
+        )
+        return AgentRun(
+            session_id,
+            turn_id,
+            caller,
+            question,
+            prefetch.bio,
+            prefetch.curated_snapshot,
+            findings,
+            final,
+            trace,
+            reasoning_details=list(working_memory.reasoning_details),
+            memory_flush_notes=memory_flush_notes,
+            frozen_memory_snapshot=working_memory.frozen_memory_snapshot.to_dict(),
+            external_recall_block=working_memory.external_recall_block,
+        )
 
     def session_search(self, query: str, caller_user_id: str) -> list[SessionSearchResult]:
-        return self.memory.session_search(query, caller_user_id)
+        return self.memory_factory.session_search(query, caller_user_id)
+
+    def lark_search(
+        self,
+        query: str,
+        *,
+        feature: str | None = None,
+        after: str | None = None,
+    ) -> dict[str, object]:
+        return self.memory_factory.search_lark(query, feature=feature, after=after)
 
     def _decompose(self, question: str, bio: BusinessIntentObject) -> list[SubQuestion]:
         metric = (bio.metric or "metric").upper()
@@ -106,15 +178,24 @@ class DSAgentPrototype:
         bio: BusinessIntentObject,
         context_token: str,
         runtime: DSToolRuntime,
+        working_memory: WorkingMemoryEnvelope,
     ) -> tuple[Finding, list[dict[str, object]]]:
+        working_memory.add_reasoning(f"Starting {sub_question.qid}: {sub_question.question}")
         events: list[dict[str, object]] = []
         if sub_question.qid == "sq4":
             experiment = runtime.experiment_get_config("exp-bundle-floor-17")
             lark = runtime.lark_search_thread(bio.feature or "unknown", after="2026-04-20")
             dashboard = runtime.dashboard_snapshot("dash-bundle-growth")
-            for tool, result in (("experiment_get_config", experiment), ("lark_search_thread", lark), ("dashboard_snapshot", dashboard)):
+            for tool, result in (
+                ("experiment_get_config", experiment),
+                ("lark_search_thread", lark),
+                ("dashboard_snapshot", dashboard),
+            ):
                 events.append({"tool": tool, **result.to_dict()})
             evidence = [result.data for result in (experiment, lark, dashboard) if result.ok]
+            working_memory.add_reasoning(
+                "Collected side-channel evidence from experiment config, dashboard snapshot, and synthetic Lark threads."
+            )
             summary = "Experiment exp-bundle-floor-17 launched on 2026-04-23 and support reported returning-user confusion afterward."
             return Finding(sub_question.qid, sub_question.question, sub_question.kind, "partial", summary, evidence), events
 
@@ -122,6 +203,7 @@ class DSAgentPrototype:
         table_result = runtime.catalog_resolve(metric, "metric")
         events.append({"tool": "catalog_resolve", **table_result.to_dict()})
         if not table_result.ok:
+            working_memory.add_reasoning(f"{sub_question.qid} stopped because catalog resolution failed.")
             return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", table_result.error or "Catalog failed", []), events
 
         table = table_result.data["table"]
@@ -134,17 +216,23 @@ class DSAgentPrototype:
             dimensions = ("segment",)
 
         plan = build_plan(metric, table, bio.feature or "bundle_discount", bio.time_window, dimensions)
+        working_memory.add_reasoning(
+            f"Validated a plan for metric={metric}, table={table}, dimensions={list(dimensions)}."
+        )
         validation = runtime.sql_plan_validate(plan, context_token)
         events.append({"tool": "sql_plan_validate", **validation.to_dict()})
         if not validation.ok:
+            working_memory.add_reasoning(f"{sub_question.qid} stopped because SQL validation refused the request.")
             return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", validation.refusal_reason or validation.error or "Validation failed", []), events
 
         result = runtime.warehouse_query(validation.data["validated_query_id"])
         events.append({"tool": "warehouse_query", **result.to_dict()})
         if not result.ok:
+            working_memory.add_reasoning(f"{sub_question.qid} stopped because the warehouse layer refused the validated handle.")
             return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", result.refusal_reason or "Warehouse refused", []), events
 
         summary = self._summarize_query_result(sub_question.qid, metric, result.data["rows"])
+        working_memory.add_reasoning(f"{sub_question.qid} completed with an evidence-grounded summary.")
         return (
             Finding(
                 sub_question.qid,
@@ -232,20 +320,3 @@ class DSAgentPrototype:
             "summary": finding.summary,
             "sql": finding.sql,
         }
-
-
-def _tokenize(text: str) -> set[str]:
-    return {part.strip(".,?!:;()[]'\"").lower() for part in text.split() if len(part.strip(".,?!:;()[]'\"")) > 2}
-
-
-def _trace_search_text(trace: dict[str, object]) -> str:
-    parts = [str(trace.get("question", "")), str(trace.get("approved_final_answer", ""))]
-    for finding in trace.get("key_findings", []):
-        if isinstance(finding, dict):
-            parts.append(str(finding.get("summary", "")))
-            parts.append(str(finding.get("sql", "")))
-    bio = trace.get("bio", {})
-    if isinstance(bio, dict):
-        parts.extend(str(value) for value in bio.values())
-    return " ".join(parts)
-

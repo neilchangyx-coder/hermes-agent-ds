@@ -763,6 +763,18 @@ class TestWhatsAppSessionKeyConsistency:
         )
         assert store._generate_session_key(source) == build_session_key(source)
 
+    def test_optional_session_key_suffix_appends_isolated_lane(self):
+        source = SessionSource(
+            platform=Platform.FEISHU,
+            chat_id="oc_room_1",
+            chat_type="dm",
+            user_id="ou_demo",
+            user_name="Analyst",
+        )
+        source._session_key_suffix = "ds"
+
+        assert build_session_key(source) == "agent:main:feishu:dm:oc_room_1:ds"
+
     def test_store_creates_distinct_group_sessions_per_user(self, store):
         first = SessionSource(
             platform=Platform.DISCORD,

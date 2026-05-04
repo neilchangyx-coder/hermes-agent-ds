@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from threading import RLock
 from typing import Any
 from uuid import uuid4
@@ -9,6 +12,9 @@ from ds_agent.domain import DEFAULT_DOMAIN
 from ds_agent.memory import DSKBMemoryProvider, PrefetchResult
 from ds_agent.models import QueryPlan, SessionSearchResult
 from ds_agent.tools import DSToolRuntime, redacted_trace, sanitize_for_memory
+
+HERMES_MEMORY_ENTRY_DELIMITER = "\n§\n"
+HERMES_MEMORY_CHAR_LIMIT = 2200
 
 
 @dataclass
@@ -145,9 +151,73 @@ class DSRuntimeStore:
             store = MemoryStore()
             store.load_from_disk()
             result = store.add("memory", content)
+        except ModuleNotFoundError as exc:
+            if exc.name != "yaml":
+                return {"success": False, "error": str(exc)}
+            return self._fallback_persist_to_hermes_memory(content, reason="memory_tool import failed: missing yaml")
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         return result
+
+    def _fallback_persist_to_hermes_memory(self, content: str, *, reason: str) -> dict[str, Any]:
+        """Persist DS summaries even when Hermes MemoryStore deps are unavailable.
+
+        This keeps the DS Hermes smoke path runnable in sparse environments while
+        still using the same MEMORY.md file location and delimiter semantics.
+        """
+
+        from hermes_constants import get_hermes_home
+
+        memory_dir = get_hermes_home() / "memories"
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        memory_path = memory_dir / "MEMORY.md"
+
+        entries = self._read_memory_entries(memory_path)
+        if content in entries:
+            usage = len(HERMES_MEMORY_ENTRY_DELIMITER.join(entries))
+            return {
+                "success": True,
+                "added": False,
+                "usage": f"{usage}/{HERMES_MEMORY_CHAR_LIMIT}",
+                "fallback": reason,
+            }
+
+        new_entries = entries + [content]
+        serialized = HERMES_MEMORY_ENTRY_DELIMITER.join(new_entries)
+        if len(serialized) > HERMES_MEMORY_CHAR_LIMIT:
+            usage = len(HERMES_MEMORY_ENTRY_DELIMITER.join(entries))
+            return {
+                "success": False,
+                "error": f"Memory at {usage}/{HERMES_MEMORY_CHAR_LIMIT} chars; DS summary would exceed the limit.",
+                "fallback": reason,
+            }
+
+        payload = serialized.strip()
+        self._atomic_write(memory_path, payload + ("\n" if payload else ""))
+        return {
+            "success": True,
+            "added": True,
+            "usage": f"{len(serialized)}/{HERMES_MEMORY_CHAR_LIMIT}",
+            "fallback": reason,
+        }
+
+    @staticmethod
+    def _read_memory_entries(path: Path) -> list[str]:
+        if not path.exists():
+            return []
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return []
+        return [entry.strip() for entry in raw.split(HERMES_MEMORY_ENTRY_DELIMITER) if entry.strip()]
+
+    @staticmethod
+    def _atomic_write(path: Path, content: str) -> None:
+        with NamedTemporaryFile("w", delete=False, dir=path.parent, encoding="utf-8") as tmp:
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            tmp_path = Path(tmp.name)
+        os.replace(tmp_path, path)
 
     def session_search(self, query: str, caller_user_id: str) -> list[SessionSearchResult]:
         return []

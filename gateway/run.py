@@ -1330,6 +1330,64 @@ class GatewayRunner:
             thread_sessions_per_user=getattr(config, "thread_sessions_per_user", False),
         )
 
+    def _apply_ds_session_routing(self, event: Any, source: SessionSource) -> None:
+        """Mark explicit/bound DS traffic so it uses an isolated gateway lane."""
+
+        try:
+            from ds_agent.hermes_agent import (
+                DS_GATEWAY_COMMAND,
+                DS_GATEWAY_SESSION_SUFFIX,
+                resolve_gateway_ds_session_policy,
+            )
+        except Exception:
+            return
+
+        try:
+            command = event.get_command()
+        except Exception:
+            command = None
+
+        force_command = bool(getattr(event, "_force_ds_gateway", False))
+        if command == DS_GATEWAY_COMMAND:
+            try:
+                force_command = bool(event.get_command_args().strip())
+            except Exception:
+                force_command = False
+
+        try:
+            session_policy = resolve_gateway_ds_session_policy(
+                source=source,
+                user_config=_load_gateway_config(),
+                force_command=force_command,
+            )
+        except Exception as exc:
+            logger.debug("DS session policy resolution failed: %s", exc)
+            session_policy = None
+
+        if session_policy and session_policy.active:
+            setattr(source, "_session_key_suffix", session_policy.session_suffix or DS_GATEWAY_SESSION_SUFFIX)
+            if getattr(session_policy, "force_new_session", False):
+                setattr(event, "_force_new_gateway_session", True)
+            return
+
+        # When a one-shot /ds run is already active for this chat, keep
+        # follow-up control messages (for example /stop or queued text) on the
+        # same DS lane so the normal chat session does not race it.
+        base_session_key = self._session_key_for_source(source)
+        ds_session_key = f"{base_session_key}:{DS_GATEWAY_SESSION_SUFFIX}"
+        if ds_session_key in getattr(self, "_running_agents", {}):
+            setattr(source, "_session_key_suffix", DS_GATEWAY_SESSION_SUFFIX)
+
+    def _get_session_entry_for_event(self, event: Any, source: SessionSource):
+        """Create or resume the session entry for an inbound gateway turn."""
+
+        force_new = bool(getattr(event, "_force_new_gateway_session", False))
+        if force_new:
+            session_key = self._session_key_for_source(source)
+            logger.info("Forcing fresh gateway session for turn: %s", session_key)
+            self._evict_cached_agent(session_key)
+        return self.session_store.get_or_create_session(source, force_new=force_new)
+
     def _resolve_session_agent_runtime(
         self,
         *,
@@ -4449,7 +4507,7 @@ class GatewayRunner:
                     # Record rate limit so subsequent messages are silently ignored
                     self.pairing_store._record_rate_limit(platform_name, source.user_id)
             return None
-        
+
         # Intercept messages that are responses to a pending /update prompt.
         # The update process (detached) wrote .update_prompt.json; the watcher
         # forwarded it to the user; now the user's reply goes back via
@@ -4458,6 +4516,7 @@ class GatewayRunner:
         # IMPORTANT: recognized slash commands must bypass this interception.
         # Otherwise control/session commands like /new or /help get silently
         # consumed as update answers instead of being dispatched normally.
+        self._apply_ds_session_routing(event, source)
         _quick_key = self._session_key_for_source(source)
         _update_prompts = getattr(self, "_update_prompt_pending", {})
         if _update_prompts.get(_quick_key):
@@ -5109,6 +5168,18 @@ class GatewayRunner:
         if canonical == "voice":
             return await self._handle_voice_command(event)
 
+        if canonical == "ds":
+            ds_payload = event.get_command_args().strip()
+            if not ds_payload:
+                return "Usage: /ds <question>"
+            try:
+                event.text = ds_payload
+                setattr(event, "_force_ds_gateway", True)
+            except Exception:
+                pass
+            # Do NOT return. Fall through so the rewritten text is routed
+            # through the normal agent path with DS prompt/tooling enabled.
+
         if self._draining:
             return f"⏳ Gateway is {self._status_action_gerund()} and is not accepting new work right now."
 
@@ -5512,7 +5583,7 @@ class GatewayRunner:
         )
 
         # Get or create session
-        session_entry = self.session_store.get_or_create_session(source)
+        session_entry = self._get_session_entry_for_event(event, source)
         session_key = session_entry.session_key
         if getattr(session_entry, "was_auto_reset", False):
             # Treat auto-reset as a full conversation boundary — drop every
@@ -6034,6 +6105,28 @@ class GatewayRunner:
         if message_text is None:
             return
 
+        ds_route_toolsets = None
+        try:
+            from ds_agent.hermes_agent import resolve_gateway_ds_routing
+
+            ds_route = resolve_gateway_ds_routing(
+                question=message_text,
+                source=source,
+                user_config=_load_gateway_config(),
+                force_command=bool(getattr(event, "_force_ds_gateway", False)),
+            )
+            if ds_route.active:
+                message_text = ds_route.user_message
+                ds_route_toolsets = list(ds_route.enabled_toolsets)
+                logger.info(
+                    "Routing gateway message through DS mode: session=%s mode=%s caller=%s",
+                    session_key,
+                    ds_route.mode,
+                    ds_route.caller_user_id,
+                )
+        except Exception as exc:
+            logger.warning("Failed to resolve DS gateway routing: %s", exc)
+
         # Bind this gateway run generation to the adapter's active-session
         # event so deferred post-delivery callbacks can be released by the
         # same run that registered them.
@@ -6064,6 +6157,11 @@ class GatewayRunner:
                 run_generation=run_generation,
                 event_message_id=event.message_id,
                 channel_prompt=event.channel_prompt,
+                forced_enabled_toolsets=ds_route_toolsets,
+                forced_model=ds_route.model or None,
+                forced_runtime_overrides=dict(ds_route.runtime_overrides or {}),
+                forced_request_overrides=dict(ds_route.request_overrides or {}),
+                forced_max_tokens=ds_route.max_tokens,
             )
 
             # Stop persistent typing indicator now that the agent is done
@@ -11608,6 +11706,11 @@ class GatewayRunner:
         _interrupt_depth: int = 0,
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
+        forced_enabled_toolsets: Optional[List[str]] = None,
+        forced_model: Optional[str] = None,
+        forced_runtime_overrides: Optional[Dict[str, Any]] = None,
+        forced_request_overrides: Optional[Dict[str, Any]] = None,
+        forced_max_tokens: Optional[int] = None,
     ) -> Dict[str, Any]:
         """
         Run the agent with the given message and context.
@@ -11647,6 +11750,13 @@ class GatewayRunner:
 
         from hermes_cli.tools_config import _get_platform_tools
         enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
+        if forced_enabled_toolsets:
+            enabled_toolsets = sorted(
+                {
+                    *enabled_toolsets,
+                    *(str(toolset).strip() for toolset in forced_enabled_toolsets if str(toolset).strip()),
+                }
+            )
         agent_cfg_local = user_config.get("agent") or {}
         disabled_toolsets = agent_cfg_local.get("disabled_toolsets") or None
 
@@ -12132,6 +12242,14 @@ class GatewayRunner:
                     "tools": [],
                 }
 
+            if forced_runtime_overrides:
+                for key, value in forced_runtime_overrides.items():
+                    if value in (None, ""):
+                        continue
+                    runtime_kwargs[key] = value
+            if forced_model:
+                model = forced_model
+
             pr = self._provider_routing
             reasoning_config = self._resolve_session_reasoning_config(
                 source=source,
@@ -12242,6 +12360,13 @@ class GatewayRunner:
                     logger.debug("interim_assistant_callback error: %s", _e)
 
             turn_route = self._resolve_turn_agent_config(message, model, runtime_kwargs)
+            if forced_request_overrides:
+                from hermes_cli.config import _deep_merge
+
+                turn_route["request_overrides"] = _deep_merge(
+                    dict(turn_route.get("request_overrides") or {}),
+                    dict(forced_request_overrides),
+                )
 
             # Check agent cache — reuse the AIAgent from the previous message
             # in this session to preserve the frozen system prompt and tool
@@ -12303,6 +12428,7 @@ class GatewayRunner:
                     gateway_session_key=session_key,
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
+                    max_tokens=forced_max_tokens,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
@@ -12320,6 +12446,7 @@ class GatewayRunner:
             agent.reasoning_config = reasoning_config
             agent.service_tier = self._service_tier
             agent.request_overrides = turn_route.get("request_overrides") or {}
+            agent.max_tokens = forced_max_tokens
 
             _bg_review_release = threading.Event()
             _bg_review_pending: list[str] = []

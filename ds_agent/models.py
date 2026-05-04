@@ -176,6 +176,10 @@ class AgentRun:
     findings: list[Finding]
     final_answer: str
     redacted_trace: dict[str, Any]
+    reasoning_details: list[str] = field(default_factory=list)
+    memory_flush_notes: list[str] = field(default_factory=list)
+    frozen_memory_snapshot: dict[str, str] | None = None
+    external_recall_block: str = ""
 
 
 @dataclass(frozen=True)

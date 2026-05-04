@@ -24,6 +24,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Any, Optional, List, Tuple
+from urllib.parse import urlparse, urlunparse
 
 logger = logging.getLogger(__name__)
 
@@ -2691,6 +2692,24 @@ def get_compatible_custom_providers(
     return compatible
 
 
+def _normalize_custom_provider_context_base_url(url: str) -> str:
+    """Normalize a custom-provider URL for context-length lookups.
+
+    Context-length overrides should match the endpoint itself, not transient
+    query params like ``api-version`` that SDKs may lift into ``default_query``.
+    """
+    value = str(url or "").strip()
+    if not value:
+        return ""
+    try:
+        parsed = urlparse(value)
+        if parsed.scheme and parsed.netloc:
+            value = urlunparse(parsed._replace(query="", fragment=""))
+    except Exception:
+        pass
+    return value.rstrip("/")
+
+
 def get_custom_provider_context_length(
     model: str,
     base_url: str,
@@ -2699,9 +2718,10 @@ def get_custom_provider_context_length(
 ) -> Optional[int]:
     """Look up a per-model ``context_length`` override from ``custom_providers``.
 
-    Matches any entry whose ``base_url`` equals ``base_url`` (trailing-slash
-    insensitive) and returns ``custom_providers[i].models.<model>.context_length``
-    if present and valid.  Returns ``None`` when no override applies.
+    Matches any entry whose ``base_url`` equals ``base_url`` after stripping
+    trailing slashes and transient query params such as ``api-version``, then
+    returns ``custom_providers[i].models.<model>.context_length`` if present
+    and valid.  Returns ``None`` when no override applies.
 
     This is the single source of truth for custom-provider context overrides,
     used by:
@@ -2728,14 +2748,14 @@ def get_custom_provider_context_length(
     if not isinstance(custom_providers, list):
         return None
 
-    target_url = (base_url or "").rstrip("/")
+    target_url = _normalize_custom_provider_context_base_url(base_url)
     if not target_url:
         return None
 
     for entry in custom_providers:
         if not isinstance(entry, dict):
             continue
-        entry_url = (entry.get("base_url") or "").rstrip("/")
+        entry_url = _normalize_custom_provider_context_base_url(entry.get("base_url") or "")
         if not entry_url or entry_url != target_url:
             continue
         models = entry.get("models")

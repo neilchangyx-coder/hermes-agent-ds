@@ -171,6 +171,8 @@ COMMAND_REGISTRY: list[CommandDef] = [
                subcommands=("connect", "disconnect", "status")),
     CommandDef("plugins", "List installed plugins and their status",
                "Tools & Skills", cli_only=True),
+    CommandDef("ds", "Ask the DS analysis agent", "Tools & Skills",
+               gateway_only=True, args_hint="<question>"),
 
     # Info
     CommandDef("commands", "Browse all commands and skills (paginated)", "Info",

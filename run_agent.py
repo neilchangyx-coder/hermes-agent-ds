@@ -2819,6 +2819,18 @@ class AIAgent:
 
         return 300.0, True
 
+    def _should_stream_codex_responses(self) -> bool:
+        """Return True when ``codex_responses`` should use ``responses.stream()``.
+
+        Some OpenAI-compatible gateways implement ``responses.create()`` but
+        stall on ``responses.stream()`` for tool-heavy turns. These env vars
+        provide a runtime escape hatch without changing the configured API mode.
+        """
+        return not (
+            env_var_enabled("HERMES_CODEX_DISABLE_STREAMING")
+            or env_var_enabled("HERMES_RESPONSES_DISABLE_STREAMING")
+        )
+
     def _compute_non_stream_stale_timeout(self, messages: list[dict[str, Any]]) -> float:
         """Compute the effective non-stream stale timeout for this request."""
         stale_base, uses_implicit_default = self._resolved_api_call_stale_timeout_base()
@@ -6318,11 +6330,15 @@ class AIAgent:
                         reason="codex_stream_request",
                         api_kwargs=api_kwargs,
                     )
-                    result["response"] = self._run_codex_stream(
-                        api_kwargs,
-                        client=request_client_holder["client"],
-                        on_first_delta=getattr(self, "_codex_on_first_delta", None),
-                    )
+                    if self._should_stream_codex_responses():
+                        result["response"] = self._run_codex_stream(
+                            api_kwargs,
+                            client=request_client_holder["client"],
+                            on_first_delta=getattr(self, "_codex_on_first_delta", None),
+                        )
+                    else:
+                        self._touch_activity("waiting for provider response (responses.create)")
+                        result["response"] = request_client_holder["client"].responses.create(**api_kwargs)
                 elif self.api_mode == "anthropic_messages":
                     result["response"] = self._anthropic_messages_create(api_kwargs)
                 elif self.api_mode == "bedrock_converse":
@@ -8267,6 +8283,9 @@ class AIAgent:
 
         if self.api_mode == "codex_responses":
             _ct = self._get_transport()
+            ephemeral_out = getattr(self, "_ephemeral_max_output_tokens", None)
+            if ephemeral_out is not None:
+                self._ephemeral_max_output_tokens = None  # consume immediately
             is_github_responses = (
                 base_url_host_matches(self.base_url, "models.github.ai")
                 or base_url_host_matches(self.base_url, "api.githubcopilot.com")
@@ -8286,7 +8305,7 @@ class AIAgent:
                 tools=self.tools,
                 reasoning_config=self.reasoning_config,
                 session_id=getattr(self, "session_id", None),
-                max_tokens=self.max_tokens,
+                max_tokens=ephemeral_out if ephemeral_out is not None else self.max_tokens,
                 request_overrides=self.request_overrides,
                 is_github_responses=is_github_responses,
                 is_codex_backend=is_codex_backend,
@@ -11370,6 +11389,7 @@ class AIAgent:
                         continue  # Retry the API call
 
                     # Check finish_reason before proceeding
+                    codex_output_limited = False
                     if self.api_mode == "codex_responses":
                         status = getattr(response, "status", None)
                         incomplete_details = getattr(response, "incomplete_details", None)
@@ -11378,10 +11398,16 @@ class AIAgent:
                             incomplete_reason = incomplete_details.get("reason")
                         else:
                             incomplete_reason = getattr(incomplete_details, "reason", None)
-                        if status == "incomplete" and incomplete_reason in {"max_output_tokens", "length"}:
-                            finish_reason = "length"
-                        else:
-                            finish_reason = "stop"
+                        codex_output_limited = bool(
+                            status == "incomplete"
+                            and incomplete_reason in {"max_output_tokens", "length"}
+                        )
+                        # Let normalize_response() decide between tool_calls and
+                        # incomplete for Responses API payloads. Routing these
+                        # directly through the generic "length" path discards
+                        # Codex's native continuation flow and can surface a
+                        # spurious truncation error instead of continuing the turn.
+                        finish_reason = "stop"
                     elif self.api_mode == "anthropic_messages":
                         _tfr = self._get_transport()
                         finish_reason = _tfr.map_finish_reason(response.stop_reason)
@@ -12907,6 +12933,16 @@ class AIAgent:
 
                 if self.api_mode == "codex_responses" and finish_reason == "incomplete":
                     self._codex_incomplete_retries += 1
+                    if codex_output_limited:
+                        _boost_base = self.max_tokens if self.max_tokens else 4096
+                        _boost = _boost_base * (self._codex_incomplete_retries + 1)
+                        self._ephemeral_max_output_tokens = min(_boost, 32768)
+                        if not self.quiet_mode:
+                            self._vprint(
+                                f"{self.log_prefix}↻ Codex hit max output tokens; "
+                                f"retrying with max_output_tokens="
+                                f"{self._ephemeral_max_output_tokens:,}"
+                            )
 
                     interim_msg = self._build_assistant_message(assistant_message, finish_reason)
                     interim_has_content = bool((interim_msg.get("content") or "").strip())
