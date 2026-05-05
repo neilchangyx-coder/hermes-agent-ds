@@ -948,6 +948,7 @@ class AIAgent:
         skip_context_files: bool = False,
         load_soul_identity: bool = False,
         skip_memory: bool = False,
+        ds_mode: bool = False,
         session_db=None,
         parent_session_id: str = None,
         iteration_budget: "IterationBudget" = None,
@@ -1028,8 +1029,9 @@ class AIAgent:
         # would mangle the escape sequences.  None = use builtins.print.
         self._print_fn = None
         self.background_review_callback = None  # Optional sync callback for gateway delivery
-        self.skip_context_files = skip_context_files
-        self.load_soul_identity = load_soul_identity
+        self.skip_context_files = skip_context_files or ds_mode
+        self.load_soul_identity = load_soul_identity and not ds_mode
+        self.ds_mode = ds_mode
         self.pass_session_id = pass_session_id
         self._credential_pool = credential_pool
         self.log_prefix_chars = log_prefix_chars
@@ -2526,6 +2528,26 @@ class AIAgent:
                 self.status_callback("lifecycle", message)
             except Exception:
                 logger.debug("status_callback error in _emit_status", exc_info=True)
+
+    def _emit_ds_workflow_terminal_step(self, tool_name: str, function_result: str) -> None:
+        """Render compact DS workflow steps in the terminal during tool execution."""
+
+        if not str(tool_name or "").startswith("ds_"):
+            return
+        try:
+            from ds_agent.hermes_agent import format_ds_workflow_step_line
+
+            step_line = format_ds_workflow_step_line(function_result)
+        except Exception:
+            logger.debug("Failed to format DS workflow step for %s", tool_name, exc_info=True)
+            return
+
+        if not step_line:
+            return
+        try:
+            self._vprint(f"{self.log_prefix}🧭 DS {step_line}", force=True)
+        except Exception:
+            pass
 
     def _emit_warning(self, message: str) -> None:
         """Emit a user-visible warning through the same status plumbing.
@@ -4836,7 +4858,11 @@ class AIAgent:
         # Some execution modes (cron) still want HERMES_HOME persona while keeping
         # cwd project instructions disabled.
         _soul_loaded = False
-        if self.load_soul_identity or not self.skip_context_files:
+        if self.ds_mode:
+            # DS mode: minimal identity, no SOUL.md or DEFAULT_AGENT_IDENTITY
+            prompt_parts = ["You are a DS Analysis Agent. Follow the coordinator contract provided in the user message."]
+            _soul_loaded = True  # Prevent fallback to DEFAULT_AGENT_IDENTITY
+        elif self.load_soul_identity or not self.skip_context_files:
             _soul_content = load_soul_md()
             if _soul_content:
                 prompt_parts = [_soul_content]
@@ -4847,7 +4873,8 @@ class AIAgent:
             prompt_parts = [DEFAULT_AGENT_IDENTITY]
 
         # Pointer to the hermes-agent skill + docs for user questions about Hermes itself.
-        prompt_parts.append(HERMES_AGENT_HELP_GUIDANCE)
+        if not self.ds_mode:
+            prompt_parts.append(HERMES_AGENT_HELP_GUIDANCE)
 
         # Tool-aware behavioral guidance: only inject when the tools are loaded
         tool_guidance = []
@@ -4855,7 +4882,7 @@ class AIAgent:
             tool_guidance.append(MEMORY_GUIDANCE)
         if "session_search" in self.valid_tool_names:
             tool_guidance.append(SESSION_SEARCH_GUIDANCE)
-        if "skill_manage" in self.valid_tool_names:
+        if "skill_manage" in self.valid_tool_names and not self.ds_mode:
             tool_guidance.append(SKILLS_GUIDANCE)
         # Kanban worker/orchestrator lifecycle — only present when the
         # dispatcher spawned this process (kanban_show check_fn gates on
@@ -4866,9 +4893,10 @@ class AIAgent:
         if tool_guidance:
             prompt_parts.append(" ".join(tool_guidance))
 
-        nous_subscription_prompt = build_nous_subscription_prompt(self.valid_tool_names)
-        if nous_subscription_prompt:
-            prompt_parts.append(nous_subscription_prompt)
+        if not self.ds_mode:
+            nous_subscription_prompt = build_nous_subscription_prompt(self.valid_tool_names)
+            if nous_subscription_prompt:
+                prompt_parts.append(nous_subscription_prompt)
         # Tool-use enforcement: tells the model to actually call tools instead
         # of describing intended actions.  Controlled by config.yaml
         # agent.tool_use_enforcement:
@@ -4929,23 +4957,24 @@ class AIAgent:
             except Exception:
                 pass
 
-        has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage'])
-        if has_skills_tools:
-            avail_toolsets = {
-                toolset
-                for toolset in (
-                    get_toolset_for_tool(tool_name) for tool_name in self.valid_tool_names
+        if not self.ds_mode:
+            has_skills_tools = any(name in self.valid_tool_names for name in ['skills_list', 'skill_view', 'skill_manage'])
+            if has_skills_tools:
+                avail_toolsets = {
+                    toolset
+                    for toolset in (
+                        get_toolset_for_tool(tool_name) for tool_name in self.valid_tool_names
+                    )
+                    if toolset
+                }
+                skills_prompt = build_skills_system_prompt(
+                    available_tools=self.valid_tool_names,
+                    available_toolsets=avail_toolsets,
                 )
-                if toolset
-            }
-            skills_prompt = build_skills_system_prompt(
-                available_tools=self.valid_tool_names,
-                available_toolsets=avail_toolsets,
-            )
-        else:
-            skills_prompt = ""
-        if skills_prompt:
-            prompt_parts.append(skills_prompt)
+            else:
+                skills_prompt = ""
+            if skills_prompt:
+                prompt_parts.append(skills_prompt)
 
         if not self.skip_context_files:
             # Use TERMINAL_CWD for context file discovery when set (gateway
@@ -9655,6 +9684,8 @@ class AIAgent:
             else:
                 function_name, function_args, function_result, tool_duration, is_error, blocked = r
 
+                self._emit_ds_workflow_terminal_step(function_name, function_result)
+
                 if not blocked:
                     function_result = self._append_guardrail_observation(
                         function_name,
@@ -10050,6 +10081,7 @@ class AIAgent:
             # Log tool errors to the persistent error log so [error] tags
             # in the UI always have a corresponding detailed entry on disk.
             _is_error_result, _ = _detect_tool_failure(function_name, function_result)
+            self._emit_ds_workflow_terminal_step(function_name, function_result)
             if not _execution_blocked:
                 function_result = self._append_guardrail_observation(
                     function_name,

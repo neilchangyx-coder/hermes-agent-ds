@@ -4,15 +4,51 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from typing import Any
 from uuid import uuid4
 
-from ds_agent.domain import DEFAULT_DOMAIN
 from ds_agent.models import BusinessIntentObject, ContextToken, CuratedSnapshot, Document
-from ds_agent.synthetic_data import DOCUMENTS, METRICS, REFERENCE_DATE
+from ds_agent.synthetic_data import DOCUMENTS, EXPERIMENTS, METRICS, REFERENCE_DATE
+
+
+_STOPWORDS = {
+    "about",
+    "also",
+    "and",
+    "both",
+    "did",
+    "does",
+    "from",
+    "had",
+    "has",
+    "have",
+    "into",
+    "our",
+    "that",
+    "the",
+    "their",
+    "them",
+    "then",
+    "this",
+    "was",
+    "were",
+    "what",
+    "when",
+    "with",
+    "would",
+    "your",
+}
 
 
 def _tokenize(text: str) -> set[str]:
-    return {part.strip(".,?!:;()[]").lower() for part in text.split() if len(part.strip(".,?!:;()[]")) > 2}
+    return {
+        part
+        for part in (
+            raw.strip(".,?!:;()[]").lower()
+            for raw in text.split()
+        )
+        if len(part) > 2 and part not in _STOPWORDS
+    }
 
 
 @dataclass
@@ -89,20 +125,95 @@ class DSKBMemoryProvider:
             overlap = len(q_tokens & haystack)
             recency_bonus = max(0, 45 - (REFERENCE_DATE - doc.updated_at).days) // 15
             score = overlap * 5 + recency_bonus
-            if score > 0:
+            if overlap > 0:
                 scored.append((score, doc))
         return [doc for _, doc in sorted(scored, key=lambda item: (-item[0], item[1].doc_id))[:limit]]
 
     def _build_bio(self, question: str, docs: list[Document]) -> BusinessIntentObject:
         q = question.lower()
-        feature = DEFAULT_DOMAIN.default_feature if "bundle" in q or any(d.feature == DEFAULT_DOMAIN.default_feature for d in docs[:2]) else None
-        metric = "gmv" if "gmv" in q or "gross sales" in q else None
-        if metric is None and "orders" in q:
+        assumption_notes: list[str] = []
+
+        # Feature extraction - check question text and retrieved docs
+        feature = None
+        if "bundle discount" in q or "bundle" in q:
+            feature = "bundle_discount"
+        elif "loyalty" in q or "tier" in q:
+            feature = "loyalty_program"
+        elif "referral" in q:
+            feature = "referral_campaign"
+        elif "flash sale" in q or "flash" in q:
+            feature = "flash_sale"
+
+        # Fall back to feature from top retrieved docs
+        if feature is None and docs:
+            top_features = [d.feature for d in docs[:2] if d.feature]
+            if top_features:
+                feature = top_features[0]
+
+        experiment_id, experiment = self._resolve_experiment(q, docs, feature)
+        if feature is None and experiment:
+            inferred_feature = str(experiment.get("feature", "") or "").strip()
+            if inferred_feature:
+                feature = inferred_feature
+                assumption_notes.append(
+                    f"Assumption: treating {experiment_id} as feature `{inferred_feature}`."
+                )
+
+        # Metric extraction
+        metric = None
+        if "gmv" in q or "gross sales" in q or "gross merchand" in q:
+            metric = "gmv"
+        elif "retention" in q or "d7" in q or "d30" in q:
+            metric = "retention_rate"
+        elif "orders" in q:
             metric = "orders"
-        if metric is None and "conversion" in q:
+        elif "checkout conversion" in q or "conversion rate" in q:
             metric = "checkout_conversion"
+        elif "cvr" in q:
+            metric = "cvr"
+        elif "ctr" in q or "click-through" in q:
+            metric = "ctr"
+        elif "aov" in q or "average order" in q:
+            metric = "aov"
+        elif "dau" in q or "daily active" in q:
+            metric = "dau"
+        elif "mau" in q or "monthly active" in q:
+            metric = "mau"
+        elif "revenue" in q or "net revenue" in q:
+            metric = "revenue"
+        elif "session duration" in q or "session time" in q:
+            metric = "session_duration"
+
+        # Fall back to metric hints from docs
+        if metric is None and docs:
+            for doc in docs[:3]:
+                if "gmv" in doc.entities or "gmv" in doc.body.lower():
+                    metric = "gmv"
+                    break
+                if "retention" in doc.entities or "retention" in doc.body.lower():
+                    metric = "retention_rate"
+                    break
+                if "conversion" in doc.body.lower():
+                    metric = "checkout_conversion"
+                    break
+
+        if metric is None and experiment:
+            primary_metric = str(experiment.get("primary_metric", "") or "").strip()
+            if primary_metric:
+                metric = primary_metric
+                assumption_notes.append(
+                    f"Assumption: using `{primary_metric}` because {experiment_id} lists it as the primary KPI."
+                )
 
         time_window = self._extract_time_window(q)
+        if not time_window and experiment:
+            recommended = experiment.get("recommended_time_window")
+            if isinstance(recommended, dict) and recommended.get("current_start") and recommended.get("current_end"):
+                time_window = dict(recommended)
+                label = str(time_window.get("label", "recommended experiment window") or "recommended experiment window")
+                assumption_notes.append(
+                    f"Assumption: using `{label}` for {experiment_id} because the question did not specify a time window."
+                )
         intents = []
         if any(word in q for word in ("why", "drop", "decline", "change")):
             intents.append("diagnostic")
@@ -117,6 +228,7 @@ class DSKBMemoryProvider:
         conflicts = []
         if any("legacy label gross sales" in doc.body.lower() for doc in docs):
             conflicts.append("Dashboard uses legacy label 'gross sales'; metric registry canonical name is GMV.")
+        conflicts.extend(assumption_notes)
 
         unresolved = []
         if not feature:
@@ -130,8 +242,9 @@ class DSKBMemoryProvider:
         confidence -= 0.15 * len(unresolved)
         if not docs:
             confidence -= 0.30
-        if conflicts:
+        if any("legacy label" in conflict.lower() for conflict in conflicts):
             confidence -= 0.03
+        confidence -= 0.04 * len(assumption_notes)
 
         return BusinessIntentObject(
             feature=feature,
@@ -161,6 +274,32 @@ class DSKBMemoryProvider:
                 "label": "April 2026",
             }
         return {}
+
+    def _resolve_experiment(
+        self,
+        question: str,
+        docs: list[Document],
+        feature: str | None,
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        for experiment_id, experiment in EXPERIMENTS.items():
+            if experiment_id.lower() in question:
+                return experiment_id, experiment
+
+        if not any(marker in question for marker in ("experiment", "launch", "post-launch", "post launch", "april 23")):
+            return None, None
+
+        candidate_features: list[str] = []
+        if feature:
+            candidate_features.append(feature)
+        for doc in docs[:3]:
+            if doc.feature and doc.feature not in candidate_features:
+                candidate_features.append(doc.feature)
+
+        for candidate_feature in candidate_features:
+            for experiment_id, experiment in EXPERIMENTS.items():
+                if str(experiment.get("feature", "") or "") == candidate_feature:
+                    return experiment_id, experiment
+        return None, None
 
     def _build_curated_snapshot(self, docs: list[Document], bio: BusinessIntentObject) -> CuratedSnapshot:
         metric_defs = []

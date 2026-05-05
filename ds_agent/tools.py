@@ -239,6 +239,7 @@ def redacted_trace(raw_trace: dict[str, Any]) -> dict[str, Any]:
     redacted["key_findings"] = sanitize_for_memory(redacted.get("key_findings", []))
     redacted["approved_final_answer"] = sanitize_for_memory(redacted.get("approved_final_answer", ""))
     redacted["reasoning_details"] = sanitize_for_memory(redacted.get("reasoning_details", []))
+    redacted["workflow_steps"] = sanitize_for_memory(redacted.get("workflow_steps", []))
     redacted["memory_flush_notes"] = sanitize_for_memory(redacted.get("memory_flush_notes", []))
     redacted["external_recall_block"] = sanitize_for_memory(redacted.get("external_recall_block", ""))
     redacted["frozen_memory_snapshot"] = sanitize_for_memory(redacted.get("frozen_memory_snapshot", {}))

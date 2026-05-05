@@ -5,7 +5,7 @@ import json
 from typing import Sequence
 
 from ds_agent.ds_agent import DSAgentPrototype
-from ds_agent.hermes_agent import HermesDSAgent, HermesDSAgentConfig, build_hermes_user_message
+from ds_agent.hermes_agent import HermesDSAgent, HermesDSAgentConfig, _load_gateway_ds_runtime_config, build_hermes_user_message
 
 
 DEFAULT_QUESTION = "Why did Bundle Discount GMV drop last week?"
@@ -61,13 +61,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.hermes:
+        # Load DS runtime config from Hermes config if not explicitly provided
+        ds_runtime = _load_gateway_ds_runtime_config(None)
         hermes_agent = HermesDSAgent(
             HermesDSAgentConfig(
-                model=args.model,
-                provider=args.provider,
-                base_url=args.base_url,
-                api_key=args.api_key,
+                model=args.model or ds_runtime.get("model", ""),
+                provider=args.provider or ds_runtime.get("runtime_overrides", {}).get("provider"),
+                base_url=args.base_url or ds_runtime.get("runtime_overrides", {}).get("base_url"),
+                api_key=args.api_key or ds_runtime.get("runtime_overrides", {}).get("api_key"),
                 max_iterations=args.max_iterations,
+                max_tokens=ds_runtime.get("max_tokens"),
             )
         )
         print(hermes_agent.answer(question, caller_user_id=args.caller))
@@ -99,7 +102,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             if question == "/new":
                 print(f"Started new standalone session: {agent.new_session()}")
                 continue
-            print(agent.answer(question, caller_user_id=args.caller).final_answer)
+            run = agent.answer(question, caller_user_id=args.caller)
+            _print_workflow_steps(run.workflow_steps)
+            print()
+            print(run.final_answer)
         return 0
 
     run = agent.answer(question, caller_user_id=args.caller)
@@ -125,6 +131,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "frozen_memory_snapshot": run.frozen_memory_snapshot,
                     "memory_flush_notes": run.memory_flush_notes,
                     "reasoning_details": run.reasoning_details,
+                    "workflow_steps": run.workflow_steps,
                     "redacted_trace": run.redacted_trace,
                     "final_answer": run.final_answer,
                 },
@@ -133,6 +140,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
     else:
+        _print_workflow_steps(run.workflow_steps)
+        print()
         print(run.final_answer)
         print("\nRedacted trace retained in memory:")
         print(json.dumps(run.redacted_trace, indent=2, sort_keys=True))
@@ -174,6 +183,21 @@ def _print_lark_results(
         print(f"- {thread['thread_id']} [{thread['updated_at']}] {thread['title']}")
         print(f"  summary: {thread['summary']}")
         print(f"  source: {thread['source_url']}")
+
+
+def _print_workflow_steps(steps: list[dict[str, object]]) -> None:
+    if not steps:
+        print("Workflow log: no steps recorded.")
+        return
+    print("Workflow log:")
+    for step in steps:
+        step_no = int(step.get("step_no", 0) or 0)
+        step_name = str(step.get("step_name", "Unnamed Step") or "Unnamed Step")
+        status = str(step.get("status", "completed") or "completed").upper()
+        detail = str(step.get("detail", "") or "").strip()
+        print(f"{step_no:02d}. {step_name} [{status}]")
+        if detail:
+            print(f"    {detail}")
 
 
 if __name__ == "__main__":

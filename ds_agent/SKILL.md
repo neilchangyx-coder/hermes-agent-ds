@@ -28,6 +28,8 @@ memory and cross-task recall; DS tools own only active-run analysis state.
 1. Use any recalled Hermes memory context already present in the turn. If the
    user references a prior DS run that is not in memory context, call the
    built-in `session_search` tool before starting new analysis.
+   For fresh analysis questions, do not use `session_search` as a substitute
+   for current-turn DS work.
 2. If the user is asking for a recap or summary of prior DS work and the
    relevant transcript is already present in conversation history, summarize
    that history directly. If the loaded history only contains a recap attempt
@@ -39,8 +41,13 @@ memory and cross-task recall; DS tools own only active-run analysis state.
 4. Use the user's real question as `question`.
 5. Set `caller_user_id` to a stable human identity. If the platform did not
    provide one, use `demo.ds@example.com` for prototype runs.
-6. If `ds_context_build` returns no `context_token`, stop and surface the
-   returned `clarify_question` or refusal reason. Do not call SQL tools.
+6. If `ds_context_build` returns no `context_token`, do not call SQL tools.
+   If the BIO or retrieved docs still point to a likely feature or experiment,
+   use `ds_side_channel_lookup` to produce a clearly-labeled provisional answer
+   from experiment, dashboard, and Lark evidence. State the assumptions about
+   the missing metric or time window, then ask a short follow-up for precise
+   warehouse-backed analysis. If the BIO cannot identify a likely scope, surface
+   the returned `clarify_question` or refusal reason instead.
 7. If a token exists, decompose the question into 3-5 sub-questions.
 8. Use `delegate_task` batch mode for child analysts. Each child prompt must
    include:
@@ -143,6 +150,7 @@ Then return a JSON finding grounded only in those tool results.
 Use this structure:
 
 - Direct answer
+- Assumptions: only when BIO caveats show inferred metric, feature, or time window
 - Business Intent Object: feature, metric, time window, confidence
 - Child findings: one bullet per child
 - SQL used: query summaries or SQL strings from child results

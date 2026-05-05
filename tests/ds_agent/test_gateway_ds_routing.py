@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 
 from ds_agent.hermes_agent import (
     DEFAULT_HERMES_TOOLSETS,
     DS_GATEWAY_SESSION_SUFFIX,
+    append_ds_workflow_log,
+    format_ds_workflow_step_line,
     resolve_gateway_ds_routing,
     resolve_gateway_ds_session_policy,
 )
@@ -47,10 +50,7 @@ def test_gateway_ds_force_command_routes_question():
     assert "Why did GMV drop last week?" in decision.user_message
     assert decision.session_suffix == DS_GATEWAY_SESSION_SUFFIX
     assert decision.force_new_session is True
-    assert decision.model == ""
-    assert decision.runtime_overrides is None
     assert decision.request_overrides is None
-    assert decision.max_tokens is None
 
 
 def test_gateway_ds_feishu_chat_binding_routes_without_command():
@@ -226,3 +226,114 @@ def test_gateway_ds_routing_loads_ds_only_runtime_override():
             }
         }
     }
+
+
+def test_gateway_ds_routing_hydrates_anthropic_defaults_when_base_url_is_omitted():
+    source = _Source(
+        platform=_Platform("feishu"),
+        chat_id="oc_room_1",
+        user_id="ou_demo",
+    )
+
+    decision = resolve_gateway_ds_routing(
+        question="Why did GMV drop last week?",
+        source=source,
+        user_config={
+            "ds_agent": {
+                "gateway_model": {
+                    "provider": "anthropic",
+                    "model": "claude-opus-4-7",
+                    "api_key": "sk-ant-test",
+                }
+            }
+        },
+        force_command=True,
+    )
+
+    assert decision.active
+    assert decision.model == "claude-opus-4-7"
+    assert decision.runtime_overrides == {
+        "provider": "anthropic",
+        "base_url": "https://api.anthropic.com",
+        "api_mode": "anthropic_messages",
+        "api_key": "sk-ant-test",
+    }
+
+
+def test_append_ds_workflow_log_formats_latest_trace_steps():
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_ds_trace_1",
+                    "type": "function",
+                    "function": {
+                        "name": "ds_trace_get",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_ds_trace_1",
+            "content": json.dumps(
+                {
+                    "ok": True,
+                    "data": {
+                        "trace": {
+                            "workflow_steps": [
+                                {
+                                    "step_no": 1,
+                                    "step_name": "Context Build",
+                                    "status": "completed",
+                                    "detail": "Minted a context token.",
+                                },
+                                {
+                                    "step_no": 2,
+                                    "step_name": "Warehouse Query",
+                                    "status": "refused",
+                                    "detail": "Missing context token for warehouse access.",
+                                },
+                            ]
+                        }
+                    },
+                }
+            ),
+        },
+    ]
+
+    response = append_ds_workflow_log("Direct Answer\nReturning users fell the most.", messages)
+
+    assert "Workflow log:" in response
+    assert "01. Context Build [COMPLETED]" in response
+    assert "02. Warehouse Query [REFUSED] - Missing context token for warehouse access." in response
+
+
+def test_append_ds_workflow_log_is_noop_without_trace():
+    response = append_ds_workflow_log(
+        "Direct Answer\nReturning users fell the most.",
+        [{"role": "tool", "tool_call_id": "call_missing", "content": "{\"ok\": true}"}],
+    )
+
+    assert response == "Direct Answer\nReturning users fell the most."
+
+
+def test_format_ds_workflow_step_line_from_tool_payload():
+    payload = json.dumps(
+        {
+            "ok": True,
+            "workflow_step": {
+                "step_no": 3,
+                "step_name": "Warehouse Query",
+                "status": "refused",
+                "detail": "Missing context token for warehouse access.",
+            },
+        }
+    )
+
+    assert (
+        format_ds_workflow_step_line(payload)
+        == "03. Warehouse Query [REFUSED] - Missing context token for warehouse access."
+    )

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
@@ -61,7 +62,9 @@ def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@exam
             "Run this through the Hermes coordinator pattern described above. "
             "Use `ds_context_build` first, then `delegate_task` for child analysts, "
             "then synthesize and call `ds_trace_get` with persist_to_hermes_memory=true "
-            "so durable DS context lands in Hermes global memory."
+            "so durable DS context lands in Hermes global memory. Do not use "
+            "`session_search` as a substitute for fresh DS analysis unless the "
+            "user is explicitly asking about prior DS work."
         )
     return "\n\n".join(
         [
@@ -76,6 +79,172 @@ def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@exam
     )
 
 
+def _parse_tool_json_payload(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, str):
+        return {}
+    candidate = raw.strip()
+    if not candidate.startswith("{"):
+        return {}
+    try:
+        payload = json.loads(candidate)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _normalize_workflow_steps(steps: Any) -> list[dict[str, Any]]:
+    if not isinstance(steps, list):
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, Mapping):
+            continue
+        try:
+            step_no = int(step.get("step_no", index))
+        except (TypeError, ValueError):
+            step_no = index
+        normalized.append(
+            {
+                "step_no": step_no,
+                "step_name": str(step.get("step_name") or "").strip() or "Unnamed Step",
+                "status": str(step.get("status") or "completed").strip().lower() or "completed",
+                "detail": re.sub(r"\s+", " ", str(step.get("detail") or "")).strip(),
+            }
+        )
+    return normalized
+
+
+def extract_ds_workflow_step_from_payload(raw: Any) -> dict[str, Any]:
+    """Recover the most recent DS workflow step from a single tool payload."""
+
+    payload = _parse_tool_json_payload(raw)
+    direct_step = payload.get("workflow_step")
+    direct_steps = _normalize_workflow_steps([direct_step]) if isinstance(direct_step, Mapping) else []
+    if direct_steps:
+        return direct_steps[-1]
+
+    data = payload.get("data") or {}
+    if not isinstance(data, Mapping):
+        return {}
+    trace = data.get("trace") or {}
+    if not isinstance(trace, Mapping):
+        return {}
+    steps = _normalize_workflow_steps(trace.get("workflow_steps"))
+    return steps[-1] if steps else {}
+
+
+def format_ds_workflow_step_line(raw_or_step: Any, *, detail_limit: int = 120) -> str:
+    """Format one DS workflow step for terminal/demo output."""
+
+    if isinstance(raw_or_step, Mapping):
+        steps = _normalize_workflow_steps([raw_or_step])
+        step = steps[-1] if steps else {}
+    else:
+        step = extract_ds_workflow_step_from_payload(raw_or_step)
+
+    if not step:
+        return ""
+
+    status = str(step.get("status") or "completed").upper()
+    line = f"{int(step.get('step_no', 0)):02d}. {step.get('step_name')} [{status}]"
+    detail = str(step.get("detail") or "").strip()
+    if detail:
+        limit = detail_limit if status in {"PARTIAL", "REFUSED", "FAILED"} else 90
+        if limit > 0 and len(detail) > limit:
+            detail = detail[: limit - 3].rstrip() + "..."
+        line += f" - {detail}"
+    return line
+
+
+def extract_ds_workflow_steps(messages: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Recover the latest DS workflow steps from ds_trace_get tool output."""
+
+    if not isinstance(messages, list):
+        return []
+
+    tool_name_by_call_id: dict[str, str] = {}
+    latest_steps: list[dict[str, Any]] = []
+
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "").strip().lower()
+        if role == "assistant":
+            tool_calls = message.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                continue
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, Mapping):
+                    continue
+                tool_call_id = str(tool_call.get("id") or "").strip()
+                function = tool_call.get("function") or {}
+                if not tool_call_id or not isinstance(function, Mapping):
+                    continue
+                tool_name = str(function.get("name") or "").strip()
+                if tool_name:
+                    tool_name_by_call_id[tool_call_id] = tool_name
+            continue
+
+        if role not in {"tool", "function"}:
+            continue
+
+        tool_call_id = str(message.get("tool_call_id") or "").strip()
+        if not tool_call_id or tool_name_by_call_id.get(tool_call_id) != "ds_trace_get":
+            continue
+
+        payload = _parse_tool_json_payload(message.get("content"))
+        data = payload.get("data") or {}
+        if not isinstance(data, Mapping):
+            continue
+        trace = data.get("trace") or {}
+        if not isinstance(trace, Mapping):
+            continue
+        steps = _normalize_workflow_steps(trace.get("workflow_steps"))
+        if steps:
+            latest_steps = steps
+
+    return latest_steps
+
+
+def format_ds_workflow_log(messages: list[dict[str, Any]] | None, *, max_steps: int = 12) -> str:
+    """Format a compact, numbered workflow summary for DS gateway replies."""
+
+    steps = extract_ds_workflow_steps(messages)
+    if not steps:
+        return ""
+
+    lines = ["Workflow log:"]
+    for step in steps[: max(1, max_steps)]:
+        status = str(step.get("status") or "completed").upper()
+        line = f"{int(step.get('step_no', 0)):02d}. {step.get('step_name')} [{status}]"
+        detail = str(step.get("detail") or "").strip()
+        if detail and status in {"PARTIAL", "REFUSED", "FAILED"}:
+            if len(detail) > 120:
+                detail = detail[:117].rstrip() + "..."
+            line += f" - {detail}"
+        lines.append(line)
+
+    omitted = len(steps) - max(1, max_steps)
+    if omitted > 0:
+        lines.append(f"... {omitted} more step(s) omitted")
+
+    return "\n".join(lines)
+
+
+def append_ds_workflow_log(final_response: str, messages: list[dict[str, Any]] | None, *, max_steps: int = 12) -> str:
+    """Append DS workflow steps to the visible reply when available."""
+
+    response = str(final_response or "").strip()
+    if not response or re.search(r"(?im)^workflow log:\s*$", response):
+        return response
+
+    workflow_log = format_ds_workflow_log(messages, max_steps=max_steps)
+    if not workflow_log:
+        return response
+    return f"{response.rstrip()}\n\n{workflow_log}"
+
+
 @dataclass(frozen=True)
 class GatewayDSRoutingDecision:
     active: bool
@@ -84,6 +253,8 @@ class GatewayDSRoutingDecision:
     caller_user_id: str = DEFAULT_DS_CALLER_ID
     user_message: str = ""
     enabled_toolsets: tuple[str, ...] = ()
+    replace_toolsets: bool = True
+    ds_mode: bool = True
     session_suffix: str = ""
     force_new_session: bool = False
     model: str = ""
@@ -170,6 +341,8 @@ def resolve_gateway_ds_routing(
         caller_user_id=caller_user_id,
         user_message=build_hermes_user_message(clean_question, caller_user_id=caller_user_id),
         enabled_toolsets=tuple(DEFAULT_HERMES_TOOLSETS),
+        replace_toolsets=True,
+        ds_mode=True,
         session_suffix=session_policy.session_suffix,
         force_new_session=session_policy.force_new_session,
         model=runtime_config.get("model", ""),
@@ -279,6 +452,58 @@ def _parse_binding(raw: str) -> tuple[str, str] | None:
     return (binding_type, binding_id)
 
 
+def _hydrate_gateway_runtime_overrides(
+    *,
+    model: str,
+    runtime_overrides: dict[str, Any],
+) -> dict[str, Any]:
+    """Fill DS runtime defaults so provider switches don't inherit stale URLs.
+
+    The gateway first resolves the session's normal runtime from the global
+    model config, then overlays DS-only overrides. If the DS config changes the
+    provider but omits ``base_url`` / ``api_mode``, the previously resolved
+    endpoint can bleed through. Resolve provider defaults here so the DS route
+    carries a complete runtime bundle.
+
+    Bare ``custom`` is intentionally skipped: without an explicit base URL, we
+    should not silently fall back to whatever global custom endpoint happens to
+    be configured.
+    """
+
+    requested_provider = str(runtime_overrides.get("provider") or "").strip()
+    if not requested_provider:
+        return runtime_overrides
+    if requested_provider.lower() == "custom":
+        return runtime_overrides
+
+    missing_base_url = not str(runtime_overrides.get("base_url") or "").strip()
+    missing_api_mode = not str(runtime_overrides.get("api_mode") or "").strip()
+    if not (missing_base_url or missing_api_mode):
+        return runtime_overrides
+
+    try:
+        from hermes_cli.runtime_provider import resolve_runtime_provider
+
+        resolved = resolve_runtime_provider(
+            requested=requested_provider,
+            explicit_api_key=str(runtime_overrides.get("api_key") or "").strip() or None,
+            explicit_base_url=str(runtime_overrides.get("base_url") or "").strip() or None,
+            target_model=model or None,
+        )
+    except Exception:
+        return runtime_overrides
+
+    hydrated = dict(runtime_overrides)
+    for key in ("provider", "base_url", "api_mode"):
+        current = str(hydrated.get(key) or "").strip()
+        if current:
+            continue
+        value = str(resolved.get(key) or "").strip()
+        if value:
+            hydrated[key] = value
+    return hydrated
+
+
 def _load_gateway_ds_runtime_config(user_config: Mapping[str, Any] | None) -> dict[str, Any]:
     """Read optional DS-only gateway runtime overrides from config."""
 
@@ -290,7 +515,43 @@ def _load_gateway_ds_runtime_config(user_config: Mapping[str, Any] | None) -> di
 
     raw_runtime = ds_cfg.get("gateway_model") or ds_cfg.get("gateway_runtime") or {}
     if not isinstance(raw_runtime, Mapping):
-        return {}
+        raw_runtime = {}
+
+    # Try loading from Hermes config if user_config didn't provide ds_agent section
+    if not raw_runtime:
+        try:
+            from hermes_cli.config import load_config
+
+            hermes_config = load_config() or {}
+            ds_cfg_hermes = hermes_config.get("ds_agent") or {}
+            if isinstance(ds_cfg_hermes, Mapping):
+                raw_runtime = ds_cfg_hermes.get("gateway_model") or ds_cfg_hermes.get("gateway_runtime") or {}
+                if not isinstance(raw_runtime, Mapping):
+                    raw_runtime = {}
+        except Exception:
+            pass
+
+    # Fallback: read ~/.hermes/config.yaml directly if hermes_cli is unavailable
+    if not raw_runtime:
+        try:
+            import yaml
+
+            try:
+                from hermes_constants import get_hermes_home
+
+                _cfg_path = get_hermes_home() / "config.yaml"
+            except Exception:
+                _cfg_path = Path.home() / ".hermes" / "config.yaml"
+            if _cfg_path.exists():
+                with open(_cfg_path) as _f:
+                    _parsed = yaml.safe_load(_f) or {}
+                _ds = _parsed.get("ds_agent") or {}
+                if isinstance(_ds, Mapping):
+                    raw_runtime = _ds.get("gateway_model") or _ds.get("gateway_runtime") or {}
+                    if not isinstance(raw_runtime, Mapping):
+                        raw_runtime = {}
+        except Exception:
+            pass
 
     model = str(raw_runtime.get("model") or raw_runtime.get("default") or "").strip()
     runtime_overrides: dict[str, Any] = {}
@@ -301,6 +562,11 @@ def _load_gateway_ds_runtime_config(user_config: Mapping[str, Any] | None) -> di
         value = str(value).strip()
         if value:
             runtime_overrides[key] = value
+
+    runtime_overrides = _hydrate_gateway_runtime_overrides(
+        model=model,
+        runtime_overrides=runtime_overrides,
+    )
 
     max_tokens = None
     raw_max_tokens = raw_runtime.get("max_tokens")
@@ -331,6 +597,7 @@ class HermesDSAgentConfig:
     base_url: str | None = None
     api_key: str | None = None
     max_iterations: int = 60
+    max_tokens: int | None = None
     quiet_mode: bool = False
 
 
@@ -349,11 +616,13 @@ class HermesDSAgent:
             provider=self.config.provider,
             model=self.config.model,
             max_iterations=self.config.max_iterations,
+            max_tokens=self.config.max_tokens,
             enabled_toolsets=DEFAULT_HERMES_TOOLSETS,
             quiet_mode=self.config.quiet_mode,
             platform="cli",
             user_id=caller_user_id,
             user_name=caller_user_id,
+            ds_mode=True,
         )
         return agent.chat(build_hermes_user_message(question, caller_user_id=caller_user_id))
 
@@ -366,10 +635,12 @@ class HermesDSAgent:
             provider=self.config.provider,
             model=self.config.model,
             max_iterations=self.config.max_iterations,
+            max_tokens=self.config.max_tokens,
             enabled_toolsets=DEFAULT_HERMES_TOOLSETS,
             quiet_mode=self.config.quiet_mode,
             platform="cli",
             user_id=caller_user_id,
             user_name=caller_user_id,
+            ds_mode=True,
         )
         return agent.run_conversation(build_hermes_user_message(question, caller_user_id=caller_user_id))

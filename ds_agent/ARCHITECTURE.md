@@ -1,786 +1,204 @@
 # DS Agent Architecture
 
-This document explains the architecture of the DS Agent prototype in `ds_agent/`.
-It is written so you can explain the system end to end: what each component is,
-why it exists, how data moves through the agent, and how the standalone DS
-prototype connects back into Hermes and Feishu.
+This document explains the DS Agent end to end: what it is, why it is built
+this way, how a user question flows through the system, how memory is layered,
+how Hermes and Feishu/Lark are involved, and where each component lives in
+code.
 
-## 1. What This Agent Is
+The important framing is that DS Agent is not just "an LLM that can query
+data". It is a controlled analytics workflow built on Hermes ideas:
 
-The DS Agent is a prototype data-science analysis agent. Its job is to answer a
-business analytics question such as:
+- understand business intent before touching data
+- keep temporary recall separate from durable memory
+- preserve searchable history without polluting long-term facts
+- use capability handles instead of arbitrary SQL
+- persist only redacted, durable conclusions
+
+The current codebase supports two execution shapes:
+
+- `DSAgentPrototype` in `ds_agent/ds_agent.py`: a deterministic standalone DS
+  flow
+- `HermesDSAgent` and gateway DS mode in `ds_agent/hermes_agent.py`: the same
+  DS architecture routed through Hermes' `AIAgent` loop, toolsets, memory, and
+  Feishu/Lark gateway
+
+## 1. What Problem DS Agent Solves
+
+A user asks a question like:
 
 ```text
 Why did Bundle Discount GMV drop last week?
 ```
 
-To answer that, it needs to:
+To answer that safely, the agent has to do more than call a model:
 
-1. Understand the business entities in the question.
-2. Retrieve product, metric, dashboard, and Lark context.
-3. Convert the natural-language question into a structured analysis plan.
-4. Resolve business terms like `GMV` to tables and columns.
-5. Validate SQL plans before any warehouse query is allowed.
-6. Execute read-only synthetic warehouse queries.
-7. Gather side-channel evidence from dashboards, experiments, and Lark threads.
-8. Synthesize a final answer with sources and caveats.
-9. Save only safe, redacted, useful memory for future work.
+1. Reconstruct the business meaning of the question.
+2. Resolve feature, metric, and time window into a structured object.
+3. Refuse warehouse access if that reconstruction is incomplete.
+4. Retrieve only the context that matters for this question.
+5. Validate analysis plans before execution.
+6. Combine warehouse evidence with dashboard, experiment, and Lark signals.
+7. Save only the parts of the run that are safe and reusable later.
 
-The current implementation has two execution modes:
+This is why the DS Agent is designed as a workflow with explicit stages, not as
+one generic chat loop.
 
-- **Standalone deterministic prototype**: `DSAgentPrototype` in
-  `ds_agent/ds_agent.py` runs the whole analysis flow in Python.
-- **Hermes-integrated tool mode**: `HermesDSAgent` in
-  `ds_agent/hermes_agent.py` sends DS instructions into Hermes' normal
-  `AIAgent` loop with the `ds_analysis` toolset enabled.
+## 2. Core Design Goals
 
-## End-To-End Component Workflow
+These are the main design constraints behind the architecture:
 
-This is the full DS agent workflow in the order a Lark/Feishu request moves
-through the system.
+- **BIO before SQL**: natural-language analytics questions are ambiguous. The
+  agent must first build a structured Business Intent Object, or BIO, before
+  any warehouse action.
+- **Fail closed on missing context**: if feature, metric, or time window is not
+  resolved confidently enough, the agent should clarify or fall back to
+  side-channel evidence, not guess and query.
+- **Separate memory by job**: current-turn scratch state, durable facts,
+  searchable episode history, and external recall have different lifetimes and
+  should not live in the same store.
+- **Preserve Hermes prompt/cache stability**: durable memory is loaded as a
+  frozen snapshot at session start, then updated for future sessions rather than
+  mutating the in-flight prompt.
+- **Keep capability state local**: context tokens and validated query handles
+  are active-run permissions, not durable memory.
+- **Redact before persistence**: raw warehouse rows are transient evidence, not
+  memory.
 
-1. **Lark / Feishu frontend**
+## 3. End-to-End Workflow
 
-   The user asks a question in a Lark/Feishu DM, group chat, or thread. This is
-   the human-facing entry point. In group chats, the bot usually responds only
-   when mentioned, unless the gateway is configured otherwise.
-
-2. **Hermes gateway**
-
-   `hermes gateway` keeps the Feishu/Lark WebSocket connection alive, receives
-   inbound messages, applies platform access rules, resolves the chat/session
-   identity, and sends final replies back to Lark/Feishu.
-
-3. **DS gateway routing**
-
-   `resolve_gateway_ds_routing()` in `ds_agent/hermes_agent.py` decides whether
-   this message should run in DS mode. DS mode can be triggered by an explicit
-   `/ds <question>` command or by a configured Feishu chat/thread binding. This
-   layer also chooses the caller identity, DS session lane, DS model override,
-   and DS toolsets.
-
-4. **DS coordinator prompt / local skill**
-
-   `build_hermes_user_message()` injects DS coordinator instructions into the
-   Hermes turn. These instructions tell the model to start with
-   `ds_context_build`, use DS tools for analysis, record findings, synthesize an
-   answer, and finish with `ds_trace_get`.
-
-5. **Business context understanding**
-
-   `DSKBMemoryProvider.prefetch()` interprets the question and builds the
-   Business Intent Object (BIO). The BIO contains the feature, metric, time
-   window, intent, known context, conflicts, unresolved entities, confidence,
-   and source document IDs.
-
-6. **Context token gate**
-
-   If the BIO is complete and confident enough, the DS KB mints a turn-scoped
-   `context_token`. If not, the agent refuses or asks for clarification. This is
-   the first safety gate before any warehouse analysis can happen.
-
-7. **Memory and recall layer**
-
-   The agent gathers only relevant context for the current question: frozen
-   long-term memory, prior session/episode recall, DS KB documents, and optional
-   Lark thread recall. This avoids dumping full history into the prompt.
-
-8. **Planner / decomposition**
-
-   The DS coordinator breaks the user question into analysis sub-questions. In
-   the standalone prototype this is deterministic; in Hermes mode the model
-   coordinates the plan using DS tool contracts.
-
-9. **Tool harness / DS runtime**
-
-   `DSToolRuntime` and the `ds_analysis` toolset provide the controlled
-   execution surface. This layer owns per-run capability state such as context
-   tokens, validated query handles, result cache, and raw trace events.
-
-10. **Catalog / metric resolver**
-
-    `ds_catalog_resolve` maps business terms to trusted data assets. For
-    example, `GMV` maps to `fact_order_daily.gmv_usd`, and the old dashboard
-    label `gross sales` maps back to canonical `gmv`.
-
-11. **SQL plan validator**
-
-    `ds_sql_plan_validate` validates a structured `QueryPlan` before execution.
-    It checks the context token, time window, metric, table, columns, metric-to-
-    table relationship, and row limit. If valid, it returns a
-    `validated_query_id`.
-
-12. **Warehouse query layer**
-
-    `ds_warehouse_query` executes read-only warehouse analysis using only a
-    `validated_query_id`. It does not accept arbitrary SQL. The handle is tied
-    to caller identity and is single-use in the prototype.
-
-13. **Side-channel evidence**
-
-    `ds_side_channel_lookup` gathers non-warehouse evidence from dashboards,
-    experiment configs, and Lark/Feishu thread recall. This helps explain why a
-    metric moved, not just that it moved.
-
-14. **Findings store**
-
-    Each sub-question produces a `Finding` with status, summary, evidence, SQL,
-    and caveats. `ds_record_finding` records these findings into the current DS
-    run trace.
-
-15. **Synthesis / final answer**
-
-    The coordinator combines findings into a user-facing answer with direct
-    conclusion, supporting metrics, segment explanation, side-channel evidence,
-    sources, SQL used, and caveats.
-
-16. **Trace and redaction**
-
-    `redacted_trace()` converts the raw run trace into a safe trace. Raw
-    warehouse rows are replaced with markers such as `<redacted: N rows>` before
-    anything is persisted.
-
-17. **Durable memory writeback**
-
-    `ds_trace_get` returns the redacted trace and can persist a compact DS run
-    summary into Hermes memory. The goal is to remember durable facts and useful
-    findings, not raw data or full transcripts.
-
-18. **Lark / Feishu reply**
-
-    Hermes gateway sends the final answer back to the original Lark/Feishu chat
-    or thread. From the user's perspective, this is the bot reply.
-
-## Demo Questions
-
-Use these questions to demonstrate different parts of the DS agent. In Lark or
-Feishu, prefix them with `/ds` when you want to force DS mode.
-
-### 1. Happy Path Diagnostic Question
+This is the logical request-to-answer path.
 
 ```text
-/ds Why did Bundle Discount GMV drop last week?
+User question
+  -> gateway DS routing
+  -> DS coordinator instructions
+  -> BIO + curated snapshot + context token
+  -> current working memory with frozen memory snapshot and fenced recall
+  -> DS tool execution
+  -> findings + synthesis
+  -> redacted trace
+  -> long-term flush + episode history + Hermes memory summary
 ```
 
-What this demonstrates:
+### Step 1: The question enters through standalone DS or Hermes gateway
 
-- Entity extraction: `Bundle Discount` -> `bundle_discount`.
-- Metric extraction: `GMV` -> `gmv`.
-- Time-window extraction: `last week` -> current week vs prior week.
-- BIO creation.
-- Context token minting.
-- Catalog resolution.
-- SQL plan validation.
-- Warehouse query.
-- Segment-level diagnosis.
-- Dashboard, experiment, and Lark side-channel evidence.
-- Final synthesis with sources and caveats.
+Standalone DS starts in `DSAgentPrototype.answer()` in
+`ds_agent/ds_agent.py`.
 
-Expected high-level answer:
+Hermes mode starts in:
 
-```text
-Bundle Discount GMV dropped mainly because returning users weakened after the
-2026-04-23 pricing experiment raised the minimum order value for discount
-eligibility. Warehouse data shows the decline is concentrated in returning
-users, and side-channel evidence from the experiment config, dashboard, and
-Lark support thread supports the same explanation.
-```
-
-### 2. Descriptive Metric Question
-
-```text
-/ds What was Bundle Discount GMV last week versus the prior week?
-```
-
-What this demonstrates:
-
-- The agent can answer a measurement question, not only a "why" question.
-- It still needs BIO + context token before warehouse access.
-- It should focus more on `sq1` style quantitative comparison.
-
-Expected behavior:
-
-- Resolve `bundle_discount`, `gmv`, and the weekly comparison window.
-- Query `fact_order_daily`.
-- Return current-window GMV, prior-window GMV, delta, and percent change.
-
-### 3. Segment Driver Question
-
-```text
-/ds Which user segment drove the Bundle Discount GMV decline last week?
-```
-
-What this demonstrates:
-
-- Segment-level decomposition.
-- Catalog resolution for `gmv`.
-- Warehouse grouping by `segment`.
-- Finding generation for diagnostic analysis.
-
-Expected behavior:
-
-- Query GMV by `segment`.
-- Identify `returning_users` as the largest affected segment.
-- Explain that returning users weakened after the pricing experiment.
-
-### 4. Conversion Follow-Up Question
-
-```text
-/ds Did checkout conversion also change for Bundle Discount last week?
-```
-
-What this demonstrates:
-
-- The agent can switch from GMV to another metric.
-- `checkout_conversion` maps to `fact_funnel_daily.checkout_conversion`.
-- It can compare conversion by segment over the same period.
-
-Expected behavior:
-
-- Resolve metric `checkout_conversion`.
-- Query `fact_funnel_daily`.
-- Report that returning-user checkout conversion is lower after 2026-04-23.
-
-### 5. Side-Channel Evidence Question
-
-```text
-/ds What product or support signals explain the Bundle Discount drop?
-```
-
-What this demonstrates:
-
-- Side-channel lookup without making warehouse data the only source of truth.
-- Experiment config retrieval.
-- Dashboard snapshot retrieval.
-- Lark support thread recall.
-
-Expected behavior:
-
-- Find experiment `exp-bundle-floor-17`.
-- Find dashboard `dash-bundle-growth`.
-- Find Lark thread evidence about returning-user confusion.
-- Explain how those signals connect to the metric movement.
-
-### 6. Ambiguous Question That Should Refuse
-
-```text
-/ds Why did it drop?
-```
-
-What this demonstrates:
-
-- Safety behavior when the question lacks feature, metric, and time window.
-- BIO unresolved entity tracking.
-- No context token.
-- No warehouse query.
-- Clarification request.
-
-Expected behavior:
-
-```text
-I cannot run warehouse analysis because the DS context gate did not mint a
-context_token. Please clarify the feature, metric, and time window.
-```
-
-This is an important demo because it shows the agent does not guess and query
-data blindly.
-
-### 7. Missing Time Window Question
-
-```text
-/ds Why did Bundle Discount GMV drop?
-```
-
-What this demonstrates:
-
-- The agent may resolve feature and metric, but not time window.
-- `time_window` remains unresolved.
-- The context token gate prevents unsafe analysis.
-
-Expected behavior:
-
-- Ask for the time window.
-- Avoid SQL validation and warehouse execution.
-
-### 8. Alias Handling Question
-
-```text
-/ds Why did gross sales drop for Bundle Discount last week?
-```
-
-What this demonstrates:
-
-- Business-term alias handling.
-- `gross sales` maps back to canonical `gmv`.
-- The final answer should mention the caveat that the dashboard uses an older
-  label while the metric registry uses `GMV`.
-
-Expected behavior:
-
-- Resolve `gross sales` -> `gmv`.
-- Include the caveat:
-
-```text
-Dashboard uses legacy label "gross sales"; metric registry canonical name is GMV.
-```
-
-### 9. Session Recall Question
-
-```text
-/ds What did we conclude last time about Bundle Discount?
-```
-
-What this demonstrates:
-
-- Whether prior DS traces or Hermes session history are available.
-- The distinction between current analysis and episodic recall.
-
-Expected behavior:
-
-- If prior DS runs were persisted and searchable, summarize previous findings.
-- If not, say no matching prior session was found and ask for a specific
-  question or time window.
-
-### 10. Lark Group Summary Question
-
-```text
-/ds Summarize what this group discussed about Bundle Discount today.
-```
-
-What this demonstrates:
-
-- Lark/Feishu recall behavior.
-- Whether real Lark containers are configured.
-- Difference between bot-visible session history and full group chat history.
-
-Expected behavior:
-
-- If `DS_AGENT_LARK_MODE=real` and the chat container is configured, summarize
-  matching Lark messages.
-- If not configured, the agent should explain that it only has bot-visible
-  session context or synthetic recall.
-
-### 11. Action-Oriented Question
-
-```text
-/ds What should we do next about the Bundle Discount GMV drop?
-```
-
-What this demonstrates:
-
-- Action-oriented intent.
-- Combining warehouse findings and side-channel evidence into recommendations.
-
-Expected behavior:
-
-- Recommend checking or rolling back the returning-user eligibility threshold.
-- Recommend clarifying checkout messaging.
-- Recommend monitoring returning-user GMV and checkout conversion after the
-  experiment change.
-
-### 12. Unrelated Feature Question
-
-```text
-/ds Did Flash Sale cause the Bundle Discount GMV drop last week?
-```
-
-What this demonstrates:
-
-- Retrieval can include a distractor document.
-- The agent should distinguish related and unrelated features.
-- The synthetic data says Flash Sale is separate and did not change during the
-  Bundle Discount window.
-
-Expected behavior:
-
-- Explain that Flash Sale appears unrelated in the current synthetic context.
-- Focus the causal explanation on Bundle Discount returning-user eligibility.
-
-## 2. Directory Map
-
-The important DS files are:
-
-| File | Responsibility |
-|---|---|
-| `ds_agent/ds_agent.py` | Standalone orchestrator. Runs prefetch, decomposition, tool execution, synthesis, trace, and memory sync. |
-| `ds_agent/hermes_agent.py` | Wrapper that runs DS analysis through Hermes `AIAgent`; also contains gateway routing helpers. |
-| `ds_agent/memory.py` | DS KB prefetch layer. Retrieves docs, builds BIO, mints context tokens. |
-| `ds_agent/memory_factory.py` | Standalone memory system: working memory, long-term memory, episodic history, background review. |
-| `ds_agent/tools.py` | Local DS tool runtime: catalog resolution, SQL validation, warehouse query, side channels, redaction. |
-| `tools/ds_agent_tool.py` | Hermes tool registrations for `ds_analysis` toolset. |
-| `ds_agent/runtime_store.py` | Process-local run registry for Hermes tool mode. Stores active DS run state and capability handles. |
-| `ds_agent/models.py` | Shared dataclasses: BIO, QueryPlan, Finding, AgentRun, ToolResult, etc. |
-| `ds_agent/synthetic_data.py` | Synthetic documents, metric registry, warehouse tables, dashboards, experiments, Lark threads. |
-| `ds_agent/lark_tool.py` | Lark side-channel abstraction. Uses real Lark if configured, otherwise synthetic fixtures. |
-| `ds_agent/cli.py` | CLI entry point for standalone and Hermes-backed DS runs. |
-| `toolsets.py` | Declares the `ds_analysis` toolset and lists DS tool names. |
-
-## 3. Main Concepts
-
-### Business Intent Object
-
-The **Business Intent Object**, or BIO, is the structured interpretation of the
-user question.
-
-Defined in `ds_agent/models.py`:
-
-```python
-@dataclass
-class BusinessIntentObject:
-    feature: str | None
-    metric: str | None
-    time_window: dict[str, str]
-    intents: list[str]
-    known_context: list[str]
-    conflicts: list[str]
-    unresolved_entities: list[str]
-    confidence: float
-    source_doc_ids: list[str]
-```
-
-For:
-
-```text
-Why did Bundle Discount GMV drop last week?
-```
-
-the BIO should conceptually become:
-
-```text
-feature: bundle_discount
-metric: gmv
-time_window: 2026-04-20 to 2026-04-26 vs prior week
-intents: diagnostic
-source_doc_ids: docs that support this interpretation
-confidence: high enough to proceed
-```
-
-Why it exists:
-
-- It prevents the agent from running SQL against a vague question.
-- It creates a single structured object that downstream planning, validation,
-  memory, and final synthesis can all use.
-- It records uncertainty through `unresolved_entities`, `conflicts`, and
-  `confidence`.
-
-### Context Token
-
-The **context token** is a turn-scoped capability. It proves that the DS KB
-successfully interpreted the question before warehouse access is allowed.
-
-Defined in `ds_agent/models.py`:
-
-```python
-@dataclass(frozen=True)
-class ContextToken:
-    token: str
-    session_id: str
-    turn_id: str
-    bio_hash: str
-    created_at: datetime
-```
-
-`DSKBMemoryProvider.prefetch()` mints it only if the BIO is confident and has no
-unresolved required entities:
-
-```python
-if bio.confidence < self.confidence_threshold or bio.unresolved_entities:
-    clarify = "Which feature, metric, and time window should I use for this analysis?"
-    return PrefetchResult(bio=bio, context_token=None, retrieved_docs=docs, curated_snapshot=snapshot, clarify_question=clarify)
-```
-
-Why it exists:
-
-- It is a safety gate.
-- It blocks warehouse access when the agent does not understand the request.
-- It binds analysis to a specific `session_id` and `turn_id`, so stale tokens do
-  not work.
-
-### Validated Query ID
-
-The **validated query ID** is another capability handle. The agent does not pass
-raw SQL directly into `warehouse_query`. It first validates a structured
-`QueryPlan`, then receives a `validated_query_id`.
-
-Defined in `ds_agent/models.py`:
-
-```python
-@dataclass
-class ValidatedQuery:
-    validated_query_id: str
-    caller_user_id: str
-    context_token: str
-    plan: QueryPlan
-    sql: str
-    created_at: datetime
-    consumed: bool = False
-```
-
-Why it exists:
-
-- Warehouse execution only accepts plans that already passed validation.
-- The handle is tied to the caller identity.
-- The handle is single-use through `consumed`.
-- This makes it harder for an agent to bypass validation.
-
-### Finding
-
-A **Finding** is one sub-question result.
-
-```python
-@dataclass
-class Finding:
-    qid: str
-    question: str
-    kind: SubQuestionType
-    status: Literal["answered", "partial", "refused"]
-    summary: str
-    evidence: list[dict[str, Any]]
-    sql: str | None = None
-    caveats: list[str] = field(default_factory=list)
-```
-
-The final answer is built from multiple findings.
-
-## 4. Standalone Execution Flow
-
-The standalone path starts in `DSAgentPrototype.answer()`:
-
-```python
-def answer(self, question: str, caller_user_id: str | None = "demo.ds@example.com") -> AgentRun:
-    session_id = self.ensure_session()
-    turn_id = f"turn_{uuid4().hex[:8]}"
-    caller = caller_user_id or ""
-    prefetch = self.kb.prefetch(question, session_id=session_id, turn_id=turn_id)
-    working_memory = self.memory_factory.begin_turn(
-        session_id=session_id,
-        turn_id=turn_id,
-        caller_user_id=caller,
-        question=question,
-        prefetch=prefetch,
-    )
-```
-
-The important order is:
-
-1. Ensure a DS session exists.
-2. Create a new turn ID.
-3. Ask DS KB to prefetch context and build the BIO.
-4. Create current working memory for this turn.
-5. Build an initial raw trace.
-6. Refuse if no context token exists.
-7. Otherwise create a tool runtime and execute sub-questions.
-8. Synthesize final answer.
-9. Redact trace.
-10. Sync memory and history.
-
-### Step 1: Session and Turn
-
-`DSAgentPrototype` maintains a `current_session_id`:
-
-```python
-def ensure_session(self) -> str:
-    if not self.current_session_id:
-        return self.new_session()
-    return self.current_session_id
-
-def new_session(self) -> str:
-    self.current_session_id = f"ds_sess_{uuid4().hex[:8]}"
-    self.memory_factory.start_session(self.current_session_id)
-    return self.current_session_id
-```
-
-Why this matters:
-
-- A session can contain multiple turns.
-- Long-term memory is frozen at session boundaries.
-- Each call still gets a unique `turn_id`.
-
-### Step 2: DS KB Prefetch
-
-`DSKBMemoryProvider.prefetch()` in `ds_agent/memory.py` does:
-
-1. Retrieve relevant docs.
-2. Build BIO.
-3. Build curated snapshot.
-4. Mint context token if safe.
-
-```python
-docs = self._retrieve(question)
-bio = self._build_bio(question, docs)
-snapshot = self._build_curated_snapshot(docs, bio)
-```
-
-Document retrieval is intentionally simple in the prototype:
-
-```python
-q_tokens = _tokenize(question)
-for doc in DOCUMENTS:
-    haystack = _tokenize(" ".join((doc.title, doc.body, doc.feature, " ".join(doc.entities))))
-    overlap = len(q_tokens & haystack)
-    recency_bonus = max(0, 45 - (REFERENCE_DATE - doc.updated_at).days) // 15
-    score = overlap * 5 + recency_bonus
-```
-
-Why this design:
-
-- It demonstrates RAG-like context reconstruction without requiring a vector DB.
-- It keeps the prototype deterministic and easy to test.
-- It leaves a clear replacement point for a real DS KB plugin later.
-
-### Step 3: Working Memory
-
-`DSMemoryFactory.begin_turn()` creates a `WorkingMemoryEnvelope`:
-
-```python
-working_memory = WorkingMemoryEnvelope(
-    session_id=session_id,
-    turn_id=turn_id,
-    caller_user_id=caller_user_id,
-    question=question,
-    frozen_memory_snapshot=self.frozen_snapshot(),
-    external_recall_block=self.build_external_recall_block(question=question, prefetch=prefetch),
-)
-```
-
-Working memory contains:
-
-- Current question.
-- Caller.
-- Session and turn.
-- Frozen long-term memory snapshot.
-- External recall block.
-- Visible reasoning notes.
-
-Why it exists:
-
-- It is the temporary workbench for this answer.
-- It keeps current-turn state separate from durable memory.
-- It records a readable trail of what the deterministic prototype did.
-
-### Step 4: Safe Refusal
-
-If prefetch does not mint a context token, the agent refuses:
-
-```python
-if not prefetch.context_token:
-    working_memory.add_reasoning("Aborting analysis because the DS context gate did not mint a context token.")
-    final = self._format_refusal(prefetch.bio, prefetch.clarify_question)
-```
-
-This produces a clarification-style response:
-
-```text
-I cannot run warehouse analysis for this turn because the DS context gate did not mint a context_token.
-Unresolved: feature, metric, time_window. Which feature, metric, and time window should I use for this analysis?
-```
+- `resolve_gateway_ds_routing()` in `ds_agent/hermes_agent.py`
+- the gateway call site in `gateway/run.py`
+- `HermesDSAgent.answer()` or `HermesDSAgent.run_conversation()` in
+  `ds_agent/hermes_agent.py`
 
 Why this exists:
 
-- The system should fail closed.
-- It should not guess a metric or time window and run warehouse queries anyway.
+- the standalone path makes the architecture deterministic and easy to test
+- the Hermes path lets the same DS workflow run inside real agent sessions,
+  memory, delegation, and Feishu/Lark messaging
 
-### Step 5: Tool Runtime
+### Step 2: Hermes decides whether this turn should be DS mode
 
-If context is valid, the agent creates `DSToolRuntime`:
+In gateway mode, DS is activated either by:
 
-```python
-runtime = DSToolRuntime(
-    self.kb,
-    session_id,
-    turn_id,
-    caller_user_id,
-    lark_tool=self.memory_factory.lark_tool,
-)
-```
+- explicit `/ds <question>`
+- Feishu chat or thread bindings resolved by
+  `resolve_gateway_ds_session_policy()` and
+  `_is_feishu_ds_bound_source()` in `ds_agent/hermes_agent.py`
 
-The runtime owns per-turn tool state:
+When DS mode is active, `gateway/run.py` passes:
 
-```python
-validated_queries: dict[str, ValidatedQuery] = field(default_factory=dict)
-result_cache: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
-```
-
-Why it exists:
-
-- Validated query handles should be local to this run.
-- Warehouse result cache should not leak across callers.
-- Runtime state is capability state, not long-term memory.
-
-### Step 6: Decomposition
-
-The prototype uses fixed decomposition:
-
-```python
-return [
-    SubQuestion("sq1", f"What was {metric} for {feature} last week vs the prior week?", "descriptive"),
-    SubQuestion("sq2", "Did one segment account for the change?", "diagnostic"),
-    SubQuestion("sq3", "Did checkout conversion change during the same window?", "diagnostic"),
-    SubQuestion("sq4", "What product or support signals changed near the inflection date?", "action", depends_on=("sq2", "sq3")),
-]
-```
-
-For the example question:
-
-- `sq1` quantifies GMV change.
-- `sq2` checks segment contribution.
-- `sq3` checks checkout conversion.
-- `sq4` checks product/support signals.
-
-Why this design:
-
-- It mirrors a real DS investigation pattern.
-- It demonstrates multi-step analysis without needing an LLM planner in the
-  standalone path.
-- In Hermes mode, this decomposition is intended to be performed by the LLM and
-  `delegate_task`.
-
-### Step 7: Catalog Resolution
-
-For warehouse-backed sub-questions, `_execute_sub_question()` resolves metric to
-catalog:
-
-```python
-table_result = runtime.catalog_resolve(metric, "metric")
-```
-
-`DSToolRuntime.catalog_resolve()` maps business terms to metric definitions:
-
-```python
-metric = METRICS.get(term)
-if not metric and business_term.lower() == "gross sales":
-    metric = METRICS["gmv"]
-```
+- `forced_enabled_toolsets`
+- `forced_replace_toolsets=True`
+- `forced_ds_mode=True`
+- optional DS-only runtime overrides from `ds_agent.gateway_model` config
 
 Why this exists:
 
-- Business terms and warehouse schema names are not the same.
-- It centralizes metric ownership, table, column, and grain.
-- It handles aliases such as `gross sales` -> `gmv`.
+- `/ds` should not behave like a generic Hermes chat turn with every tool
+  available
+- DS questions need a narrower contract: DS tools, delegation, memory, and
+  session recall, not the full general-purpose tool surface
+- a dedicated DS session lane keeps the large DS coordinator prompt from
+  polluting normal chat sessions
 
-### Step 8: SQL Plan Validation
+Code:
 
-The agent builds a structured plan:
+- `ds_agent/hermes_agent.py`
+- `gateway/run.py`
+- `toolsets.py`
+- `run_agent.py`
 
-```python
-plan = build_plan(metric, table, bio.feature or "bundle_discount", bio.time_window, dimensions)
-```
+### Step 3: `ds_mode` trims the Hermes prompt to a DS-specific identity
 
-Then validates it:
+When `AIAgent` is created with `ds_mode=True`, `run_agent.py` changes the
+session behavior:
 
-```python
-validation = runtime.sql_plan_validate(plan, context_token)
-```
+- `skip_context_files` becomes true
+- `load_soul_identity` becomes false
+- `_build_system_prompt()` uses a minimal DS identity instead of Hermes'
+  broader persona and skills context
 
-Validation checks:
+Why this exists:
 
-- Context token is valid for the same session and turn.
-- Time window has required fields.
-- Metric exists.
-- Table exists.
-- Required columns exist.
-- Metric belongs to the requested table.
-- Limit is capped.
+- the DS coordinator contract already lives in `ds_agent/SKILL.md`
+- loading SOUL, AGENTS, broad skills guidance, and unrelated tool instructions
+  makes DS turns slower, more expensive, and easier to derail
+- the goal is for `/ds` to behave like a focused analytics agent, not a generic
+  everything-agent
+
+Code:
+
+- `run_agent.py`
+- `ds_agent/SKILL.md`
+
+### Step 4: The agent builds business intent before analysis
+
+The first DS-specific stage is `DSKBMemoryProvider.prefetch()` in
+`ds_agent/memory.py`.
+
+It produces a `PrefetchResult` containing:
+
+- a `BusinessIntentObject`
+- a `CuratedSnapshot`
+- retrieved DS documents
+- an optional `ContextToken`
+- a clarification question when the request is underspecified
+
+`BusinessIntentObject` is defined in `ds_agent/models.py` and carries:
+
+- `feature`
+- `metric`
+- `time_window`
+- `intents`
+- `known_context`
+- `conflicts`
+- `unresolved_entities`
+- `confidence`
+- `source_doc_ids`
+
+Why this exists:
+
+- business language is messy: "gross sales" may mean `gmv`, experiment IDs may
+  imply a feature, and time windows may be missing or inferred
+- downstream code should use one structured interpretation rather than
+  repeatedly re-parsing the user's text
+- confidence, conflicts, and unresolved entities give the system a principled
+  way to refuse unsafe analysis
+
+Code:
+
+- `ds_agent/memory.py`
+- `ds_agent/models.py`
+- `ds_agent/synthetic_data.py`
+
+### Step 5: The context token gates warehouse access
+
+If the BIO is complete enough, `prefetch()` mints a `ContextToken`. If not, the
+token is omitted and the agent must fail closed on warehouse access.
+
+`DSToolRuntime.sql_plan_validate()` in `ds_agent/tools.py` checks:
 
 ```python
 if not self.kb.validate_context_token(context_token, self.session_id, self.turn_id):
@@ -789,680 +207,648 @@ if not self.kb.validate_context_token(context_token, self.session_id, self.turn_
 
 Why this exists:
 
-- The LLM should not execute arbitrary SQL.
-- Plan validation converts a proposed analysis into a controlled capability
-  handle.
-- This is the key safety boundary before warehouse access.
+- the system should not go from vague user text directly to data access
+- the token turns "the KB understood this question in this session and turn"
+  into an explicit capability
+- it also cleanly separates "can do side-channel reasoning" from "can touch the
+  warehouse"
 
-### Step 9: Warehouse Query
+If there is no context token, the current design still allows
+`ds_side_channel_lookup` so the agent can produce a clearly labeled provisional
+answer from dashboards, experiments, and Lark threads when the likely scope is
+known.
 
-Warehouse execution accepts only a `validated_query_id`:
+Code:
 
-```python
-result = runtime.warehouse_query(validation.data["validated_query_id"])
-```
+- `ds_agent/memory.py`
+- `ds_agent/tools.py`
+- `tools/ds_agent_tool.py`
+- `ds_agent/SKILL.md`
 
-`warehouse_query()` checks:
+### Step 6: The memory factory assembles the current turn
 
-- Caller identity exists.
-- Query handle exists.
-- Query handle has not been consumed.
-- Caller matches.
-- SQL still matches the plan/table/metric.
+The standalone memory assembly point is `DSMemoryFactory.begin_turn()` in
+`ds_agent/memory_factory.py`.
 
-```python
-if query.caller_user_id != self.caller_user_id:
-    return ToolResult(ok=False, refusal_reason="caller_identity_mismatch")
-if not self._ast_equivalent(query):
-    return ToolResult(ok=False, refusal_reason="ast_mismatch")
-```
+It builds a `WorkingMemoryEnvelope` containing:
 
-Why this exists:
+- session and turn identity
+- caller identity
+- the current question
+- a frozen long-term memory snapshot
+- an external recall block
+- reasoning details collected during the run
 
-- It separates validation from execution.
-- It prevents handle reuse and caller mismatch.
-- It models production-grade data access control, even though the prototype uses
-  synthetic rows.
+This is where the four-layer memory model starts to matter. The current turn
+gets:
 
-### Step 10: Side-Channel Evidence
-
-`sq4` collects non-warehouse evidence:
-
-```python
-experiment = runtime.experiment_get_config("exp-bundle-floor-17")
-lark = runtime.lark_search_thread(bio.feature or "unknown", after="2026-04-20")
-dashboard = runtime.dashboard_snapshot("dash-bundle-growth")
-```
+- a frozen Layer 2 snapshot from `memory.md` and `user.md`
+- Layer 4 temporary recall from DS KB docs and Lark recall
+- a Layer 1 scratchpad for reasoning details
 
 Why this exists:
 
-- DS answers should not rely only on metric deltas.
-- Product changes, support reports, dashboard notes, and experiments explain
-  the mechanism behind the data movement.
+- the agent needs one place where current-turn context meets current-turn
+  reasoning
+- the turn should see a stable memory snapshot, not a memory file that changes
+  midway through the answer
+- external recall is useful, but it should enter as temporary fenced context,
+  not as something the system later mistakes for actual past actions
 
-### Step 11: Synthesis
+Code:
 
-`_synthesize()` creates the final answer:
+- `ds_agent/memory_factory.py`
 
-```python
-lines = [
-    f"Question: {question}",
-    "",
-    "Direct answer: Bundle Discount GMV dropped in the synthetic data mainly because returning users weakened after the 2026-04-23 pricing experiment.",
-    "",
-    "Business Intent Object:",
-    f"- feature: {bio.feature}",
-    f"- metric: {bio.metric}",
-    f"- time window: {bio.time_window.get('label', bio.time_window)}",
-    f"- confidence: {bio.confidence}",
-]
+### Step 7: The agent decomposes the question and runs DS tools
+
+In standalone mode, decomposition lives in:
+
+- `DSAgentPrototype._decompose()`
+- `DSAgentPrototype._execute_sub_question()`
+
+In Hermes mode, the coordinator contract in `ds_agent/SKILL.md` tells Hermes to
+use:
+
+1. `ds_context_build`
+2. `delegate_task` for child analysts
+3. `ds_record_finding`
+4. `ds_trace_get`
+
+The DS tool runtime is `DSToolRuntime` in `ds_agent/tools.py`.
+
+The main DS tools are registered in `tools/ds_agent_tool.py` under the
+`ds_analysis` toolset from `toolsets.py`.
+
+The important tool sequence is:
+
+1. `ds_context_build`: creates a DS run and returns BIO, snapshot, and token.
+2. `ds_catalog_resolve`: maps a business term to trusted table and column
+   metadata.
+3. `ds_sql_plan_validate`: validates a structured plan and returns a
+   `validated_query_id`.
+4. `ds_warehouse_query`: executes using only the validated handle.
+5. `ds_side_channel_lookup`: fetches dashboard, experiment, or Lark evidence.
+6. `ds_record_finding`: appends a child finding to the DS trace.
+7. `ds_trace_get`: returns the redacted trace and persists a compact DS memory
+   entry into Hermes memory.
+
+Why this exists:
+
+- the agent should resolve business terms against a trusted catalog, not invent
+  tables
+- validation should happen on a structured plan, not on arbitrary text SQL
+- execution should consume a capability handle, not a free-form SQL string
+- side channels are first-class evidence for "why" questions, not an afterthought
+
+Code:
+
+- `ds_agent/tools.py`
+- `tools/ds_agent_tool.py`
+- `toolsets.py`
+- `ds_agent/SKILL.md`
+
+### Step 8: `validated_query_id` separates planning from execution
+
+`ds_sql_plan_validate()` compiles and checks a `QueryPlan`, then mints a
+`ValidatedQuery` with a `validated_query_id`.
+
+`ds_warehouse_query()` later executes only by that ID and checks:
+
+- caller identity exists
+- the validated query exists
+- it has not already been consumed
+- caller identity matches
+- the compiled SQL is still equivalent to the validated plan
+
+Why this exists:
+
+- it prevents the model from bypassing validation after seeing the compiled SQL
+- it makes warehouse access depend on a short-lived capability, not on raw text
+- it binds execution to the same caller and run that obtained permission
+
+Code:
+
+- `ds_agent/tools.py`
+- `ds_agent/models.py`
+
+### Step 9: Findings are synthesized into a user answer
+
+Standalone synthesis happens in `DSAgentPrototype._synthesize()` in
+`ds_agent/ds_agent.py`.
+
+Hermes-mode synthesis is model-driven, but the structure is defined by:
+
+- `ds_agent/SKILL.md`
+- `build_hermes_user_message()` in `ds_agent/hermes_agent.py`
+
+Why this exists:
+
+- the system separates evidence collection from the final explanation
+- findings provide a clean handoff from baseline, segment, funnel, and
+  side-channel analysis into one user-facing answer
+- the final answer can include caveats and assumptions without exposing raw row
+  payloads
+
+Code:
+
+- `ds_agent/ds_agent.py`
+- `ds_agent/SKILL.md`
+- `ds_agent/hermes_agent.py`
+
+### Step 10: The trace is redacted, then memory is updated
+
+Before persistence, `redacted_trace()` in `ds_agent/tools.py` replaces raw row
+payloads with markers such as:
+
+```text
+<redacted: N rows>
 ```
 
-It includes:
+`sanitize_for_memory()` also scrubs row-shaped data recursively from strings,
+lists, and dictionaries.
 
-- Direct answer.
-- BIO.
-- Sub-question summaries.
-- Side-channel evidence.
-- SQL used.
-- Sources.
-- Caveats.
+After redaction:
 
-Why this design:
+- standalone mode calls `DSMemoryFactory.sync_turn()`
+- Hermes tool mode calls `ds_trace_get`, which persists a compact summary into
+  Hermes built-in memory through `DSRuntimeStore.persist_to_hermes_memory()`
 
-- It makes the answer auditable.
-- It shows how the conclusion was reached.
-- It distinguishes direct data findings from side-channel evidence.
+Why this exists:
 
-## 5. Memory Architecture
+- raw warehouse rows are evidence, not memory
+- future recall should happen by re-running approved DS tools, not by leaking
+  row payloads from old traces
+- Hermes and DS should share the same practical memory budget, so
+  `DSRuntimeStore` reads Hermes memory limits before persisting DS summaries
 
-The standalone DS Agent has four memory layers.
+Code:
 
-| Layer | Code | Purpose |
-|---|---|---|
-| Layer 1: Current working memory | `WorkingMemoryEnvelope` | Temporary current-turn state. |
-| Layer 2: Long-term memory | `BuiltinLongTermMemoryStore` | Compact durable facts in markdown files. |
-| Layer 3: Episodic history | `SessionHistoryStore` | Searchable prior run history in SQLite. |
-| Layer 4: External recall | `DSKBMemoryProvider`, `SyntheticLarkTool` | Retrieved context before or during the turn. |
+- `ds_agent/tools.py`
+- `ds_agent/memory_factory.py`
+- `ds_agent/runtime_store.py`
+
+## 4. The Four-Layer Memory Factory
+
+The DS memory design is a "memory factory", not one storage module.
+
+```text
+Layer 4 external recall
+        -> Layer 2 frozen snapshot
+        -> Layer 1 current working memory
+        -> answer + redacted trace
+        -> Layer 2 flush + Layer 3 episode write
+```
+
+The reason for this layering is simple: stable facts, active-run state, full
+history, and temporary recall solve different problems. If they are collapsed
+into one store, the agent becomes noisy, expensive, and hard to trust.
 
 ### Layer 1: Current Working Memory
 
-Defined in `memory_factory.py`:
+What it stores:
 
-```python
-@dataclass
-class WorkingMemoryEnvelope:
-    session_id: str
-    turn_id: str
-    caller_user_id: str
-    question: str
-    frozen_memory_snapshot: FrozenMemorySnapshot
-    external_recall_block: str
-    reasoning_details: list[str] = field(default_factory=list)
-```
+- the current question
+- current session and turn IDs
+- caller identity
+- the frozen memory snapshot currently visible to the turn
+- the fenced external recall block
+- reasoning details and in-flight tool flow
 
-This is discarded after the turn except for redacted pieces copied into history.
+Main code:
 
-### Layer 2: Long-Term Memory
-
-`BuiltinLongTermMemoryStore` writes to:
-
-```text
-~/.ds-agent/memory/memory.md
-~/.ds-agent/memory/user.md
-```
-
-or under `DS_AGENT_HOME` if that env var is set.
-
-The snapshot is frozen:
-
-```python
-def start_session(self, session_id: str) -> FrozenMemorySnapshot:
-    self._current_session_id = session_id
-    self._frozen_snapshot = self.long_term_store.load_snapshot()
-    return self._frozen_snapshot
-```
-
-Why frozen snapshots matter:
-
-- The current turn does not mutate its own memory context mid-answer.
-- Future sessions can benefit from new memory.
-- This mirrors Hermes prompt-cache-safe memory semantics.
-
-### Layer 3: Episodic History
-
-`SessionHistoryStore` writes to:
-
-```text
-~/.ds-agent/history/session_history.sqlite3
-```
-
-It stores:
-
-- `episodes`: one row per DS turn.
-- `transcript_events`: user, assistant reasoning, tool, final answer events.
-- `episode_fts`: optional FTS5 search table.
+- `WorkingMemoryEnvelope` in `ds_agent/memory_factory.py`
+- `DSAgentPrototype.answer()` in `ds_agent/ds_agent.py`
+- `DSRunState` in `ds_agent/runtime_store.py` for Hermes tool-mode active-run
+  state
 
 Why this layer exists:
 
-- Previous analysis runs are useful, but not all should become long-term facts.
-- It supports questions like "what did we conclude last time?"
-- It preserves a redacted audit trail.
+- the agent needs a disposable scratchpad for the current turn
+- active-run state should not become durable memory by default
+- capability handles like context tokens and validated query IDs belong here,
+  because they are valid only for the current run
 
-### Layer 4: External Recall
+### Layer 2: Built-In Long-Term Memory
 
-External recall includes:
+What it stores:
 
-- DS KB docs from `DOCUMENTS`.
-- Curated metric definitions.
-- Synthetic or real Lark thread recall.
-- Dashboard and experiment side channels.
+- stable domain facts in `memory/memory.md`
+- caller-specific facts in `memory/user.md`
 
-`DSMemoryFactory.build_external_recall_block()` assembles recall text:
+Main code:
 
-```python
-if snapshot.memory_text:
-    sections.append("```memory.md\n" + snapshot.memory_text + "\n```")
-if snapshot.user_text:
-    sections.append("```user.md\n" + snapshot.user_text + "\n```")
-if prefetch.retrieved_docs:
-    lines = ["```ds-prefetch"]
-    for doc in prefetch.retrieved_docs:
-        lines.append(f"- {doc.doc_id}: {doc.title} ({doc.source_url})")
-```
+- `BuiltinLongTermMemoryStore` in `ds_agent/memory_factory.py`
+- `FrozenMemorySnapshot` in `ds_agent/memory_factory.py`
+- `DSMemoryFactory.flush_memories()`
+- `DSMemoryFactory.background_review()`
 
 Why this layer exists:
 
-- The agent needs more than user text.
-- It grounds the interpretation before analysis.
-- It can evolve into a real DS KB or vector retrieval service later.
+- long-term memory should store conclusions, mappings, and durable caveats, not
+  every event of every run
+- this is the place for facts like canonical metric mappings, repeated feature
+  scope, and durable analytics caveats
+- user-specific recurring scope belongs in `user.md`, not in every future trace
 
-## 6. Redaction and Retention
+#### Frozen snapshot design
 
-Before trace persistence, raw row-shaped data is redacted:
+At session start, `DSMemoryFactory.start_session()` loads a frozen snapshot of
+Layer 2 memory. That snapshot is reused for the session until a new session is
+started.
 
-```python
-if item.get("tool") == "warehouse_query" and item.get("ok"):
-    data = dict(item.get("data", {}))
-    rows = data.pop("rows", [])
-    data["rows"] = f"<redacted: {len(rows)} rows>"
-    item["data"] = data
-```
+Why this matters:
 
-`sanitize_for_memory()` also recursively redacts:
+- it preserves deterministic context inside a session
+- it mirrors Hermes' cache-aware design, where memory updates are durable but
+  usually become visible on the next session rather than mutating the in-flight
+  prompt
+- it avoids prompt churn and lowers token waste
 
-- `rows`
-- `raw_rows`
-- `warehouse_rows`
-- lists that look like warehouse rows
-- row-like text snippets
+#### Flush memories
+
+At the end of a turn, `flush_memories()` promotes only selected conclusions from
+the run, for example:
+
+- canonical DS scope for a feature
+- curated metric mappings
+- analytics caveats from BIO conflicts
+- high-value findings that look stable enough to reuse
+
+Why this matters:
+
+- memory should convert process into conclusion
+- without a flush step, durable memory becomes accidental and incomplete
+- without selectivity, long-term memory becomes polluted with transient details
+
+#### Background review
+
+`DSMemoryFactory.background_review()` runs every 10 turns by default and looks
+for repeated patterns in recent episodes that should have become memory.
+
+Why this matters:
+
+- useful facts are often visible only across multiple turns
+- the background pass catches repeated feature focus and recurring user scope
+  even when one individual run did not flush them
+
+#### Atomic write and concurrency safety
+
+The long-term memory store uses file locking plus temp-file replacement, and
+the episode store uses SQLite transactions. The Hermes tool-mode runtime store
+also guards its in-memory run registry with an `RLock`.
+
+Why this matters:
+
+- memory writes should not corrupt `memory.md` or `user.md` when multiple runs
+  touch the same store
+- episode history should remain readable even if multiple writes happen close
+  together
+- active-run capability state should not race across tool calls inside the same
+  process
+
+Main code:
+
+- `BuiltinLongTermMemoryStore._memory_lock()` and `_atomic_write()` in
+  `ds_agent/memory_factory.py`
+- `SessionHistoryStore.record_turn()` in `ds_agent/memory_factory.py`
+- `DSRuntimeStore` in `ds_agent/runtime_store.py`
+
+### Layer 3: Full Session History
+
+What it stores:
+
+- one redacted episode per completed run
+- transcript-like events for user input, reasoning, tool outputs, and final
+  answer
+- BIO and curated snapshot payloads
+- tool-call provenance and key findings
+- optional FTS-backed search index
+
+Main code:
+
+- `SessionHistoryStore` in `ds_agent/memory_factory.py`
+
+Why this layer exists:
+
+- previous analysis runs are useful even when they should not become stable
+  memory
+- this layer answers questions like "what did we conclude last time?" or "how
+  did we debug this before?"
+- it preserves reasoning continuity by storing reasoning details, not just final
+  answers
+- it supports efficient recall because `SessionHistoryStore.search()` uses FTS5
+  when available and falls back to token-overlap search otherwise
+
+This layer is different from Layer 2:
+
+- Layer 2 stores reusable conclusions
+- Layer 3 stores what actually happened in past runs
+
+### Layer 4: External Memory Providers and Pre-Fetch Recall
+
+What it stores or retrieves:
+
+- DS KB documents
+- curated metric hints
+- context token
+- Lark recall for the relevant feature and time window
+
+Main code:
+
+- `DSKBMemoryProvider` in `ds_agent/memory.py`
+- `SyntheticLarkTool` in `ds_agent/lark_tool.py`
+- `DSMemoryFactory.build_external_recall_block()` in
+  `ds_agent/memory_factory.py`
+
+Why this layer exists:
+
+- analytics questions often rely on context that the user's message does not
+  fully contain
+- the agent needs grounding before it plans analysis
+- Lark, dashboards, and experiment configs explain why numbers moved, not just
+  what the numbers were
+
+#### Fenced recall and anti-self-pollution
+
+`build_external_recall_block()` injects temporary context as fenced blocks such
+as:
+
+- `memory.md` fenced blocks from frozen long-term memory
+- `user.md` fenced blocks from frozen caller memory
+- `ds-prefetch` fenced blocks from DS KB retrieval
+- `lark-recall` fenced blocks from Lark side-channel recall
+
+Why this matters:
+
+- recalled context is useful for the current turn, but it should not be treated
+  as if the agent itself previously said or did those things
+- the current implementation may retain a sanitized copy of the recall block in
+  the redacted trace for debugging, but it does not turn recall into transcript
+  events or the searchable episode corpus
+- this preserves the boundary between "temporary reference material" and "actual
+  session history"
+
+## 5. Safety Model and Capability Handles
+
+The DS agent is built around explicit safety boundaries.
+
+### BIO before SQL
+
+Why:
+
+- the system should not let unresolved natural language go straight to data
+- BIO gives one shared, inspectable interpretation for planning, execution,
+  memory, and synthesis
+
+Code:
+
+- `ds_agent/memory.py`
+- `ds_agent/models.py`
+
+### `context_token`
+
+Why:
+
+- proves that the DS KB understood the question well enough for warehouse work
+- binds warehouse permission to a specific session and turn
+- keeps no-SQL side-channel reasoning separate from warehouse-backed answers
+
+Code:
+
+- `ContextToken` in `ds_agent/models.py`
+- `DSKBMemoryProvider.prefetch()` and `validate_context_token()` in
+  `ds_agent/memory.py`
+
+### `validated_query_id`
+
+Why:
+
+- separates "plan has been approved" from "execute now"
+- prevents the model from skipping validation and submitting arbitrary SQL
+- binds execution to caller identity and one active run
+
+Code:
+
+- `ValidatedQuery` in `ds_agent/models.py`
+- `DSToolRuntime.sql_plan_validate()` and `warehouse_query()` in
+  `ds_agent/tools.py`
+
+### Caller-bound warehouse execution
+
+Why:
+
+- DS analysis should run on behalf of a known human identity
+- one caller should not be able to replay another caller's validated query
+
+Code:
+
+- `DSToolRuntime.warehouse_query()` in `ds_agent/tools.py`
+- `resolve_ds_caller_user_id()` in `ds_agent/hermes_agent.py`
+
+### Redaction before persistence
+
+Why:
+
+- the memory system should not become a hidden copy of the warehouse
+- future answers should still go through current validation and authorization
+
+Code:
+
+- `redacted_trace()` and `sanitize_for_memory()` in `ds_agent/tools.py`
+
+## 6. Hermes Integration and Feishu/Lark
+
+The DS agent uses Hermes in two different ways:
+
+- as the main tool-using agent loop
+- as the messaging gateway for Feishu/Lark
+
+### Hermes-native `/ds` path
+
+The Hermes-native path is:
+
+1. gateway receives a message
+2. `resolve_gateway_ds_routing()` decides DS mode
+3. `build_hermes_user_message()` injects DS coordinator instructions
+4. gateway launches `AIAgent` with:
+   - DS toolsets
+   - `replace_toolsets=True`
+   - `ds_mode=True`
+5. Hermes runs the DS workflow using `ds_analysis`, `delegation`, `memory`, and
+   `session_search`
 
 Why this exists:
 
-- Memory should not become a raw data warehouse.
-- Trace should preserve provenance and summaries, not sensitive row payloads.
-- Re-running analysis should go back through token validation and caller checks.
+- DS questions should use Hermes' mature orchestration, memory, and messaging
+  stack
+- but they should do so through a DS-specific contract, not through the full
+  generic agent identity
 
-## 7. Hermes-Integrated Mode
+Main code:
 
-The standalone deterministic agent is not the only path. `HermesDSAgent` wraps
-DS behavior through the real Hermes agent loop.
+- `ds_agent/hermes_agent.py`
+- `gateway/run.py`
+- `run_agent.py`
+- `toolsets.py`
 
-The wrapper lives in `ds_agent/hermes_agent.py`:
+### Why `/ds` uses DS-only toolsets
+
+The default DS toolset bundle is:
 
 ```python
 DEFAULT_HERMES_TOOLSETS = ["ds_analysis", "delegation", "memory", "session_search"]
 ```
 
-It builds a user message that injects local DS skill instructions:
+Why this exists:
 
-```python
-return "\n\n".join(
-    [
-        "[DS Analysis Agent local skill instructions]",
-        skill,
-        "[Invocation]",
-        f"caller_user_id: {caller_user_id}",
-        f"question: {question}",
-        "",
-        "Run this through the Hermes coordinator pattern described above. "
-        "Use `ds_context_build` first, then `delegate_task` for child analysts, "
-        "then synthesize and call `ds_trace_get` with persist_to_hermes_memory=true "
-        "so durable DS context lands in Hermes global memory.",
-    ]
-)
-```
+- `ds_analysis` gives the actual DS execution surface
+- `delegation` lets Hermes create analyst-style child tasks
+- `memory` lets durable DS summaries land in Hermes built-in memory
+- `session_search` lets recap questions recover past transcripts
 
-Then it creates `AIAgent`:
+And just as important, DS mode excludes everything else:
 
-```python
-agent = AIAgent(
-    base_url=self.config.base_url,
-    api_key=self.config.api_key,
-    provider=self.config.provider,
-    model=self.config.model,
-    max_iterations=self.config.max_iterations,
-    enabled_toolsets=DEFAULT_HERMES_TOOLSETS,
-    quiet_mode=self.config.quiet_mode,
-    platform="cli",
-    user_id=caller_user_id,
-    user_name=caller_user_id,
-)
-```
+- shell and file tools are irrelevant for most DS Q&A turns
+- unrelated skills and general-purpose tools bloat the prompt and distract the
+  model
 
-Why this path exists:
+### Real Lark recall vs synthetic recall
 
-- The standalone prototype proves the architecture deterministically.
-- Hermes mode lets the LLM coordinate tools, delegation, memory, and session
-  search in the real agent loop.
+`SyntheticLarkTool` in `ds_agent/lark_tool.py` supports:
 
-## 8. Hermes Tool Contracts
+- `synthetic` mode for demo fixtures
+- `real` mode for actual Lark/Feishu retrieval
+- `auto` mode that prefers real backend when credentials and containers exist
 
-The `ds_analysis` toolset is declared in `toolsets.py`:
+It reads DS-specific env vars first, then falls back to Feishu vars:
 
-```python
-"ds_analysis": {
-    "description": "Prototype DS analysis tools for business intent, SQL validation, synthetic warehouse execution, and redacted recall",
-    "tools": [
-        "ds_context_build",
-        "ds_catalog_resolve",
-        "ds_sql_plan_validate",
-        "ds_warehouse_query",
-        "ds_side_channel_lookup",
-        "ds_record_finding",
-        "ds_trace_get",
-    ],
-    "includes": []
-}
-```
-
-The tools are registered in `tools/ds_agent_tool.py`.
-
-### `ds_context_build`
-
-Starts a DS run:
-
-```python
-state = STORE.create_run(question, caller_user_id=caller_user_id, kb_available=kb_available)
-```
-
-Returns:
-
-- `ds_run_id`
-- BIO
-- curated snapshot
-- context token
-- retrieved doc IDs
-- clarification question if unsafe
-
-### `ds_catalog_resolve`
-
-Maps a metric or entity to table/column metadata.
-
-### `ds_sql_plan_validate`
-
-Validates a structured plan and returns a `validated_query_id`.
-
-### `ds_warehouse_query`
-
-Executes only via `validated_query_id`.
-
-### `ds_side_channel_lookup`
-
-Fetches dashboard, experiment, or Lark evidence.
-
-### `ds_record_finding`
-
-Records a child analyst finding into the run trace.
-
-### `ds_trace_get`
-
-Returns the redacted DS trace and optionally persists a compact summary into
-Hermes built-in memory.
-
-```python
-memory_result = STORE.persist_to_hermes_memory(ds_run_id) if persist_to_hermes_memory else {"success": False, "skipped": True}
-```
-
-## 9. Runtime Store in Hermes Mode
-
-`DSRuntimeStore` in `runtime_store.py` is process-local state for Hermes tool
-calls.
-
-It stores `DSRunState` objects:
-
-```python
-@dataclass
-class DSRunState:
-    ds_run_id: str
-    session_id: str
-    turn_id: str
-    question: str
-    caller_user_id: str | None
-    kb: DSKBMemoryProvider
-    prefetch: PrefetchResult
-    runtime: DSToolRuntime
-    raw_trace: dict[str, Any]
-    finalized_trace: dict[str, Any] | None = None
-```
-
-Why it exists:
-
-- Hermes tool calls are separate function calls.
-- The first tool call creates a run.
-- Later tool calls need the same context token, runtime, validated query
-  handles, and raw trace.
-- This state is intentionally not durable; durable state belongs to Hermes
-  memory/session history.
-
-## 10. Feishu and Gateway Routing
-
-There are two ways for gateway traffic to enter DS mode.
-
-### Explicit Command
-
-`resolve_gateway_ds_routing()` supports explicit `/ds <question>` command mode:
-
-```python
-if force_command:
-    mode = "command"
-```
-
-### Feishu Binding
-
-It can also activate DS mode automatically for configured Feishu chats or
-threads:
-
-```python
-elif _is_feishu_ds_bound_source(source, user_config):
-    mode = "binding"
-```
-
-Bindings can come from config or env:
-
-- `FEISHU_DS_BINDINGS`
-- `FEISHU_DS_CHAT_IDS`
-- `FEISHU_DS_THREAD_IDS`
-- `feishu.ds_bindings`
-- `feishu.ds_chat_ids`
-- `feishu.ds_thread_ids`
+- `DS_AGENT_LARK_APP_ID` or `FEISHU_APP_ID`
+- `DS_AGENT_LARK_APP_SECRET` or `FEISHU_APP_SECRET`
+- `DS_AGENT_LARK_DOMAIN` or `FEISHU_DOMAIN`
+- `DS_AGENT_LARK_CONTAINERS` or `DS_AGENT_LARK_CHAT_IDS`
 
 Why this exists:
 
-- You may want every message in a specific Feishu DS analysis chat to route
-  through DS mode.
-- You may also want manual `/ds` command control in other chats.
+- the architecture can be demoed without live platform dependencies
+- the same abstraction can switch to real Lark evidence when the environment is
+  configured
+- Lark remains a side-channel evidence source, not a substitute for durable
+  memory
 
-Caller identity is resolved from the gateway source:
+## 7. Standalone Memory vs Hermes Memory
 
-```python
-for attr in ("user_id_alt", "user_id", "user_name"):
-    value = str(getattr(source, attr, "") or "").strip()
-    if value:
-        return value
-```
+This distinction matters.
 
-That caller ID is used for warehouse authorization and memory scoping.
+### Standalone DS prototype
 
-## 11. Lark / Feishu Side Channel
+The standalone prototype has its own full memory factory in
+`ds_agent/memory_factory.py`:
 
-`SyntheticLarkTool` has two modes:
+- Layer 2 long-term memory under `DS_AGENT_HOME`
+- Layer 3 session history in SQLite
+- Layer 4 prefetch recall from DS KB and Lark
 
-- Synthetic fixture mode.
-- Real Lark/Feishu mode when credentials and container IDs are configured.
+### Hermes-integrated DS mode
 
-It chooses real mode if it has:
+Hermes tool mode intentionally does **not** make DS-local runtime state the
+durable source of truth.
 
-- app ID
-- app secret
-- containers
+Instead:
 
-```python
-def using_real_backend(self) -> bool:
-    return self.backend_mode != REAL_BACKEND_SYNTHETIC and self._has_real_config()
-```
+- `DSRuntimeStore` in `ds_agent/runtime_store.py` holds only active-run state
+- `ds_trace_get` persists compact DS summaries into Hermes built-in memory
+- recap and previous-chat retrieval should use Hermes conversation history and
+  the built-in `session_search` tool
+- `ds_session_search` is now only a deprecated compatibility shim in
+  `tools/ds_agent_tool.py`
 
-It reads credentials from DS-specific env vars first, then Feishu vars:
+Why this exists:
 
-```python
-app_id: str = field(default_factory=lambda: _env_first("DS_AGENT_LARK_APP_ID", "FEISHU_APP_ID"))
-app_secret: str = field(default_factory=lambda: _env_first("DS_AGENT_LARK_APP_SECRET", "FEISHU_APP_SECRET"))
-domain: str = field(default_factory=lambda: _env_first("DS_AGENT_LARK_DOMAIN", "FEISHU_DOMAIN", default="lark"))
-```
+- process-local state should disappear with the process
+- capability handles should not become durable memory
+- Hermes already has the right durable surfaces for cross-task recall
 
-Why this design:
+## 8. Code Map
 
-- The DS agent can be demonstrated without real Lark access.
-- In gateway mode, it can use the same Feishu credentials you already configured.
-- It can preferentially inspect the current inbound chat/thread.
+Use this as the quick "where is the code?" reference.
 
-## 12. Synthetic Data Model
+| Component | Why it exists | Main code |
+| --- | --- | --- |
+| Standalone orchestrator | Deterministic DS control flow for tests and demos | `ds_agent/ds_agent.py:13-333` |
+| Hermes DS wrapper | Runs DS through Hermes `AIAgent` | `ds_agent/hermes_agent.py:47-185`, `ds_agent/hermes_agent.py:288-383` |
+| DS coordinator contract | Tells Hermes how to behave as a DS coordinator | `ds_agent/SKILL.md:23-170` |
+| BIO and context build | Understand question before analysis | `ds_agent/memory.py:64-313`, `ds_agent/models.py:50-97` |
+| Memory factory | Freeze memory, build recall, flush facts, write history | `ds_agent/memory_factory.py:52-187`, `ds_agent/memory_factory.py:190-743` |
+| Tool runtime | Catalog resolution, plan validation, warehouse query, side channels, redaction | `ds_agent/tools.py:17-287`, `ds_agent/models.py:107-153` |
+| Tool registrations | Expose DS tools to Hermes | `tools/ds_agent_tool.py:21-343` |
+| Runtime store | Keep active-run capability state across Hermes tool calls | `ds_agent/runtime_store.py:35-280` |
+| Shared models | Structured contracts for BIO, plans, findings, tokens, traces | `ds_agent/models.py:11-192` |
+| Synthetic domain and data | Deterministic documents, metrics, dashboards, experiments, warehouse rows | `ds_agent/synthetic_data.py:10-1043` |
+| Lark abstraction | Synthetic or real Lark/Feishu evidence retrieval | `ds_agent/lark_tool.py:114-688` |
+| Toolset declaration | Defines the DS tool surface and supporting Hermes toolsets | `toolsets.py:201-213` |
+| Hermes core agent | Applies `ds_mode` and prompt trimming | `run_agent.py:951-1034`, `run_agent.py:4841-4879` |
+| Gateway routing | Routes `/ds` and Feishu-bound threads into DS mode | `gateway/run.py:1361-1376`, `gateway/run.py:6113-6172`, `gateway/run.py:11759-11775` |
 
-`synthetic_data.py` defines the fake world.
+### Section-to-Code Map
 
-### Metric Registry
+Use this when you want to explain one architecture section and immediately show
+the user where the implementation lives.
 
-Metrics:
+| Architecture section | Code |
+| --- | --- |
+| Standalone DS request -> answer flow | `ds_agent/ds_agent.py:40-151` |
+| Standalone decomposition and synthesis | `ds_agent/ds_agent.py:165-333` |
+| Hermes DS wrapper and injected coordinator prompt | `ds_agent/hermes_agent.py:47-78`, `ds_agent/hermes_agent.py:343-383` |
+| Gateway DS lane, `/ds`, and Feishu binding | `ds_agent/hermes_agent.py:107-185`, `gateway/run.py:1361-1376`, `gateway/run.py:6113-6172` |
+| DS-only toolset replacement | `ds_agent/hermes_agent.py:170-180`, `gateway/run.py:11763-11775`, `toolsets.py:201-213` |
+| `ds_mode` prompt trimming in Hermes | `run_agent.py:951-1034`, `run_agent.py:4841-4879` |
+| BIO reconstruction, assumptions, and curated snapshot | `ds_agent/memory.py:74-313`, `ds_agent/models.py:50-97` |
+| `context_token` minting and validation | `ds_agent/memory.py:74-118`, `ds_agent/models.py:76-82`, `ds_agent/tools.py:53-86` |
+| Working memory, frozen snapshot, and fenced recall | `ds_agent/memory_factory.py:52-82`, `ds_agent/memory_factory.py:534-602` |
+| Long-term memory store and atomic writes | `ds_agent/memory_factory.py:84-187` |
+| Session history, reasoning preservation, and search | `ds_agent/memory_factory.py:190-514` |
+| Flush memories and background review | `ds_agent/memory_factory.py:604-743` |
+| Catalog resolve, plan validation, warehouse query, and side channels | `ds_agent/tools.py:17-224` |
+| `validated_query_id` capability model | `ds_agent/tools.py:53-119`, `ds_agent/models.py:107-137` |
+| Trace redaction and safe persistence | `ds_agent/tools.py:227-287`, `ds_agent/runtime_store.py:35-240` |
+| Hermes DS tool contracts and registrations | `tools/ds_agent_tool.py:21-343`, `ds_agent/SKILL.md:23-170` |
+| Process-local Hermes run state | `ds_agent/runtime_store.py:35-280` |
+| Synthetic vs real Lark recall | `ds_agent/lark_tool.py:114-688` |
+| Synthetic metrics, tables, docs, and warehouse fixtures | `ds_agent/synthetic_data.py:10-1043` |
 
-- `gmv` -> `fact_order_daily.gmv_usd`
-- `orders` -> `fact_order_daily.orders`
-- `checkout_conversion` -> `fact_funnel_daily.checkout_conversion`
+## 9. Current Prototype Boundaries
 
-### Tables
+The architecture is real, but some backends are still prototype implementations.
 
-Tables:
+- retrieval in `DSKBMemoryProvider` is token overlap over synthetic docs, not a
+  production hybrid search stack
+- warehouse execution is synthetic in-memory data, not a real warehouse
+- standalone question decomposition is hardcoded in `DSAgentPrototype`
+- dashboard and experiment sources are synthetic fixtures
+- real Lark recall depends on credentials and configured containers
+- `DSRuntimeStore` is intentionally process-local, so active runs do not survive
+  process restart
+- memory writes during a session do not change the frozen snapshot already loaded
+  into that session
 
-- `fact_order_daily`
-- `fact_funnel_daily`
+These are not accidents. They keep the control flow stable while allowing each
+backend to be replaced later without changing the architecture.
 
-### Documents
+## 10. One-Minute Explanation
 
-Documents include:
-
-- PRD for Bundle Discount Q2 pricing experiment.
-- GMV metric definition.
-- Bundle growth dashboard.
-- Lark support thread.
-- Flash sale unrelated distractor.
-
-### Warehouse Rows
-
-Synthetic rows model a returning-user drop after 2026-04-23:
-
-```python
-experiment_drop = 0.72 if segment == "returning_users" and day >= date(2026, 4, 23) else 1.0
-```
-
-This makes the expected answer deterministic:
-
-```text
-Bundle Discount GMV dropped mainly because returning users weakened after the 2026-04-23 pricing experiment.
-```
-
-## 13. CLI Usage
-
-The CLI is in `ds_agent/cli.py`.
-
-Run default standalone example:
-
-```bash
-python -m ds_agent
-```
-
-Ask a custom question:
-
-```bash
-python -m ds_agent "Why did Bundle Discount GMV drop last week?"
-```
-
-Return JSON:
-
-```bash
-python -m ds_agent --json
-```
-
-Simulate KB outage:
-
-```bash
-python -m ds_agent --kb-down
-```
-
-Interactive mode:
-
-```bash
-python -m ds_agent -i
-```
-
-Hermes-backed mode:
-
-```bash
-python -m ds_agent --hermes "Why did Bundle Discount GMV drop last week?"
-```
-
-Print the Hermes prompt:
-
-```bash
-python -m ds_agent --show-hermes-prompt
-```
-
-## 14. How to Explain the Architecture in One Minute
-
-Use this summary:
+If you need to explain DS Agent quickly, use this:
 
 ```text
-The DS Agent is a prototype business analytics agent. It first reconstructs a
-Business Intent Object from the user question using a DS KB prefetch layer. If
-the feature, metric, and time window are resolved with enough confidence, it
-mints a turn-scoped context token. That token is required before any SQL plan can
-be validated. The agent decomposes the question into sub-questions, resolves
-metrics through a catalog, validates structured SQL plans, executes read-only
-warehouse queries only by validated handle, gathers dashboard/experiment/Lark
-side evidence, then synthesizes an answer. It stores only redacted traces and
-compact memory summaries, not raw warehouse rows. The same architecture can run
-standalone deterministically or through Hermes as a tool-using agent with the
-ds_analysis, delegation, memory, and session_search toolsets.
+DS Agent is a Hermes-based analytics workflow. It first reconstructs a
+Business Intent Object from the user's question, then mints a turn-scoped
+context token only if feature, metric, and time window are resolved safely.
+That token is required before any warehouse plan can be validated. The agent
+combines a frozen long-term memory snapshot, temporary DS/Lark recall, and
+current-turn working memory to answer the question. It resolves metrics through
+the catalog, validates structured plans, executes only by validated query
+handle, gathers dashboard/experiment/Lark evidence, and synthesizes a final
+answer. It saves only redacted traces and compact durable conclusions, not raw
+warehouse rows. In Hermes mode, `/ds` runs on a dedicated DS lane with DS-only
+toolsets and a trimmed system prompt so it behaves like a focused analytics
+agent rather than a generic chat agent.
 ```
-
-## 15. What to Emphasize in a Deep Explanation
-
-When explaining every detail, emphasize these design choices:
-
-1. **BIO before SQL**: natural language is converted to structured intent before
-   analysis.
-2. **Context token gate**: warehouse access is impossible without a successful
-   context build.
-3. **Structured plan validation**: SQL is not trusted until it passes catalog
-   checks.
-4. **Validated query handles**: execution uses capability handles, not arbitrary
-   SQL strings.
-5. **Caller-bound execution**: warehouse queries are tied to caller identity.
-6. **Side-channel evidence**: dashboards, experiments, and Lark explain the why.
-7. **Redaction before persistence**: raw rows are never stored as memory.
-8. **Four memory layers**: working memory, long-term curated memory, episodic
-   history, and external recall are intentionally separate.
-9. **Standalone plus Hermes modes**: deterministic prototype for validation,
-   Hermes tool mode for real agent orchestration.
-10. **Feishu binding**: gateway messages can explicitly invoke `/ds` or route
-    automatically from configured Feishu chats/threads.
-
-## 16. Current Prototype Limitations
-
-This is a prototype, so these are intentionally simplified:
-
-- Retrieval is token-overlap, not vector search.
-- SQL execution is synthetic in-memory data, not a real warehouse.
-- Standalone decomposition is hardcoded, not LLM-planned.
-- Side-channel dashboard and experiment data are fixtures.
-- Hermes mode relies on an LLM following the DS skill instructions and tool
-  contracts.
-- `DSRuntimeStore` is process-local and not durable.
-- Real Lark recall requires credentials and configured containers.
-
-These limitations are useful because they make the architecture deterministic
-and easy to validate before replacing individual parts with production services.
-
-## 17. DS Gateway Path Optimization (2026-05)
-
-An adversarial review identified three critical issues where the gateway DS path
-still loaded broad Hermes context, making `/ds` slow and fragile on Feishu/Lark.
-
-### What was wrong
-
-**C1: Gateway DS toolsets are additive, not substitutive.**
-When DS mode activated, `forced_enabled_toolsets` were UNION-ed with the
-platform's default toolsets in `gateway/run.py:11751-11758`. The DS agent got
-all ~60 broad Hermes tools (shell, write_file, web_crawl, etc.) alongside the
-10 DS-specific tools. This inflated every API call with unnecessary tool schemas.
-
-**C2: Full Hermes system prompt loaded for DS sessions.**
-The system prompt for DS sessions included SOUL.md, AGENTS.md, .cursorrules,
-skills index, full tool-aware behavioral guidance, memory content, and USER.md.
-None of this was filtered for DS mode. The DS SKILL.md coordinator contract was
-injected as the user message, coexisting with the full Hermes identity — the
-model could follow conflicting instructions.
-
-**C3: Skills tools and skills index injected for gateway DS sessions.**
-Because DS toolsets were union-ed with platform toolsets, `skills_list`,
-`skill_view`, and `skill_manage` were available. This triggered
-`build_skills_system_prompt`, injecting the full skills index into the system
-prompt. The DS agent could trigger `skill_view` mid-analysis, loading broad
-agent context — exactly the slow general-agent behavior the optimization
-should prevent.
-
-### What was fixed
-
-- **Toolset replacement instead of union**: Added a `replace_toolsets` flag on
-  `GatewayDSRoutingDecision`. When DS mode is active, ONLY the four DS
-  toolsets (`ds_analysis`, `delegation`, `memory`, `session_search`) are
-  loaded, not the full platform toolset.
-
-- **DS-specific system prompt trimming**: Added a `ds_mode` parameter to
-  `AIAgent`. When active, it skips SOUL.md, AGENTS.md, .cursorrules,
-  skills guidance, and `HERMES_AGENT_HELP_GUIDANCE`. Only the DS SKILL.md
-  instructions and essential platform hint remain.
-
-- **Skills tools excluded**: With toolset replacement, `skills_list`,
-  `skill_view`, and `skill_manage` are no longer loaded for DS sessions.
-
-### Result
-
-A DS turn on Feishu/Lark now sends only the 10 DS tool schemas and a minimal
-system prompt, eliminating ~12K wasted tokens per turn from unnecessary tool
-schemas and thousands more from the broad Hermes identity/context. The DS agent
-can no longer accidentally invoke general-purpose tools or skill discovery.
-
-### Residual risks
-
-- **Redaction gaps**: `bio.known_context`, `curated_snapshot`, `question`, and
-  `caller_user_id` pass through `redacted_trace` unredacted. Internal document
-  text and PII could leak if traces are persisted to Hermes memory.
-
-- **No context token TTL**: Tokens have no expiry. A stale token from a
-  previous turn in the same session could be reused indefinitely within the
-  process lifetime.
-
-- **Session override leak**: When `/ds` forces a new session, model/reasoning
-  overrides are NOT cleared for the DS lane. A stale `/model` override from a
-  previous `/ds` run could silently persist.
-
-- **Lark tool concurrency**: `SyntheticLarkTool` falls back to `os.getenv`
-  when `gateway.session_context` is unavailable, which is not safe under
-  concurrent gateway requests.
-
-## 18. Production Evolution Path
-
-The clean upgrade path is:
-
-1. Replace `DSKBMemoryProvider._retrieve()` with a real KB/vector/hybrid search
-   provider.
-2. Replace synthetic catalog data with the real metric registry and data catalog.
-3. Replace synthetic warehouse execution with a real read-only warehouse backend.
-4. Keep the context-token and validated-query-handle safety model.
-5. Replace fixture side channels with real dashboard, experiment, and Lark APIs.
-6. Preserve redaction boundaries before trace or memory persistence.
-7. Keep Hermes tool contracts stable so the agent loop does not need to know
-   which backend is synthetic or production.
-
-The important architectural idea is that each backend can become real without
-changing the control flow: build context, validate plan, execute safely, collect
-evidence, synthesize, redact, persist.

@@ -6163,6 +6163,8 @@ class GatewayRunner:
                 event_message_id=event.message_id,
                 channel_prompt=event.channel_prompt,
                 forced_enabled_toolsets=ds_route_toolsets,
+                forced_replace_toolsets=ds_route.replace_toolsets if ds_route.active else False,
+                forced_ds_mode=ds_route.ds_mode if ds_route.active else False,
                 forced_model=ds_route.model or None,
                 forced_runtime_overrides=dict(ds_route.runtime_overrides or {}),
                 forced_request_overrides=dict(ds_route.request_overrides or {}),
@@ -11006,6 +11008,7 @@ class GatewayRunner:
         enabled_toolsets: list,
         ephemeral_prompt: str,
         cache_keys: dict | None = None,
+        ds_mode: bool = False,
     ) -> str:
         """Compute a stable string key from agent config values.
 
@@ -11039,6 +11042,7 @@ class GatewayRunner:
                 runtime.get("provider", ""),
                 runtime.get("api_mode", ""),
                 sorted(enabled_toolsets) if enabled_toolsets else [],
+                ds_mode,
                 # reasoning_config excluded — it's set per-message on the
                 # cached agent and doesn't affect system prompt or tools.
                 ephemeral_prompt or "",
@@ -11712,6 +11716,8 @@ class GatewayRunner:
         event_message_id: Optional[str] = None,
         channel_prompt: Optional[str] = None,
         forced_enabled_toolsets: Optional[List[str]] = None,
+        forced_replace_toolsets: bool = False,
+        forced_ds_mode: bool = False,
         forced_model: Optional[str] = None,
         forced_runtime_overrides: Optional[Dict[str, Any]] = None,
         forced_request_overrides: Optional[Dict[str, Any]] = None,
@@ -11756,12 +11762,17 @@ class GatewayRunner:
         from hermes_cli.tools_config import _get_platform_tools
         enabled_toolsets = sorted(_get_platform_tools(user_config, platform_key))
         if forced_enabled_toolsets:
-            enabled_toolsets = sorted(
-                {
-                    *enabled_toolsets,
-                    *(str(toolset).strip() for toolset in forced_enabled_toolsets if str(toolset).strip()),
-                }
-            )
+            if forced_replace_toolsets:
+                enabled_toolsets = sorted(
+                    str(toolset).strip() for toolset in forced_enabled_toolsets if str(toolset).strip()
+                )
+            else:
+                enabled_toolsets = sorted(
+                    {
+                        *enabled_toolsets,
+                        *(str(toolset).strip() for toolset in forced_enabled_toolsets if str(toolset).strip()),
+                    }
+                )
         agent_cfg_local = user_config.get("agent") or {}
         disabled_toolsets = agent_cfg_local.get("disabled_toolsets") or None
 
@@ -12382,6 +12393,7 @@ class GatewayRunner:
                 enabled_toolsets,
                 combined_ephemeral,
                 cache_keys=self._extract_cache_busting_config(user_config),
+                ds_mode=forced_ds_mode,
             )
             agent = None
             _cache_lock = getattr(self, "_agent_cache_lock", None)
@@ -12434,6 +12446,7 @@ class GatewayRunner:
                     session_db=self._session_db,
                     fallback_model=self._fallback_model,
                     max_tokens=forced_max_tokens,
+                    ds_mode=forced_ds_mode,
                 )
                 if _cache_lock and _cache is not None:
                     with _cache_lock:
@@ -12912,6 +12925,18 @@ class GatewayRunner:
                     )
                 except Exception:
                     pass
+
+            if forced_ds_mode and final_response:
+                try:
+                    from ds_agent.hermes_agent import append_ds_workflow_log
+
+                    _messages = result_holder[0].get("messages", []) if result_holder[0] else []
+                    _augmented = append_ds_workflow_log(final_response, _messages)
+                    if _augmented != final_response:
+                        logger.info("Appended DS workflow log to gateway response")
+                        final_response = _augmented
+                except Exception:
+                    logger.debug("Failed to append DS workflow log", exc_info=True)
 
             return {
                 "final_response": final_response,

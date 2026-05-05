@@ -5,8 +5,31 @@ from uuid import uuid4
 
 from ds_agent.memory import DSKBMemoryProvider
 from ds_agent.memory_factory import DSMemoryFactory, WorkingMemoryEnvelope
-from ds_agent.models import AgentRun, BusinessIntentObject, Finding, SessionSearchResult, SubQuestion
+from ds_agent.models import AgentRun, BusinessIntentObject, Finding, SessionSearchResult, SubQuestion, append_workflow_step
 from ds_agent.tools import DSToolRuntime, build_plan, redacted_trace
+
+
+def _record_workflow_step(
+    raw_trace: dict[str, object],
+    working_memory: WorkingMemoryEnvelope,
+    *,
+    step_name: str,
+    detail: str,
+    status: str = "completed",
+) -> None:
+    workflow_steps = raw_trace.setdefault("workflow_steps", [])
+    if not isinstance(workflow_steps, list):
+        workflow_steps = []
+        raw_trace["workflow_steps"] = workflow_steps
+    step = append_workflow_step(
+        workflow_steps,
+        step_name=step_name,
+        detail=detail,
+        status=status,  # type: ignore[arg-type]
+    )
+    working_memory.add_reasoning(
+        f"Step {step.step_no:02d} [{step.step_name}] ({step.status}): {step.detail}"
+    )
 
 
 @dataclass
@@ -57,14 +80,54 @@ class DSAgentPrototype:
             "bio": prefetch.bio.to_dict(),
             "curated_snapshot": prefetch.curated_snapshot.to_dict(),
             "tool_results": [],
+            "workflow_steps": [],
             "frozen_memory_snapshot": working_memory.frozen_memory_snapshot.to_dict(),
             "external_recall_block": working_memory.external_recall_block,
         }
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Session Setup",
+            detail=f"Prepared standalone DS turn for session={session_id}, turn={turn_id}, caller={caller or '<missing>'}.",
+        )
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Context Prefetch",
+            detail=self._prefetch_workflow_detail(prefetch.bio, prefetch.curated_snapshot.selected_doc_ids),
+            status="partial" if not prefetch.context_token else "completed",
+        )
 
         if not prefetch.context_token:
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name="Context Gate",
+                detail=self._context_gate_detail(prefetch.bio, context_token=False),
+                status="refused",
+            )
             working_memory.add_reasoning("Aborting analysis because the DS context gate did not mint a context token.")
             final = self._format_refusal(prefetch.bio, prefetch.clarify_question)
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name="Final Refusal",
+                detail="Returned a clarification/refusal response instead of warehouse-backed analysis.",
+                status="refused",
+            )
             raw_trace["approved_final_answer"] = final
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name="Trace Redaction",
+                detail="Redacting trace payload before persistence.",
+            )
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name="Memory Sync",
+                detail="Persisting redacted trace, session history, and memory flush candidates.",
+            )
             raw_trace["reasoning_details"] = list(working_memory.reasoning_details)
             trace = redacted_trace(raw_trace)
             memory_flush_notes = self.memory_factory.sync_turn(
@@ -91,11 +154,18 @@ class DSAgentPrototype:
                 final,
                 trace,
                 reasoning_details=list(working_memory.reasoning_details),
+                workflow_steps=list(trace.get("workflow_steps", [])),
                 memory_flush_notes=memory_flush_notes,
                 frozen_memory_snapshot=working_memory.frozen_memory_snapshot.to_dict(),
                 external_recall_block=working_memory.external_recall_block,
             )
 
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Context Gate",
+            detail=self._context_gate_detail(prefetch.bio, context_token=True),
+        )
         runtime = DSToolRuntime(
             self.kb,
             session_id,
@@ -104,6 +174,12 @@ class DSAgentPrototype:
             lark_tool=self.memory_factory.lark_tool,
         )
         sub_questions = self._decompose(question, prefetch.bio)
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Analysis Plan",
+            detail=f"Decomposed the question into {len(sub_questions)} sub-questions: {', '.join(sub_question.qid for sub_question in sub_questions)}.",
+        )
         findings: list[Finding] = []
         for sub_question in sub_questions:
             finding, tool_events = self._execute_sub_question(
@@ -112,13 +188,33 @@ class DSAgentPrototype:
                 prefetch.context_token.token,
                 runtime,
                 working_memory,
+                raw_trace,
             )
             findings.append(finding)
             raw_trace["tool_results"].extend(tool_events)  # type: ignore[union-attr]
 
         final = self._synthesize(question, prefetch.bio, findings)
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Final Synthesis",
+            detail=self._synthesis_workflow_detail(findings),
+            status="partial" if any(finding.status != "answered" for finding in findings) else "completed",
+        )
         raw_trace["key_findings"] = [self._finding_trace_item(finding) for finding in findings]
         raw_trace["approved_final_answer"] = final
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Trace Redaction",
+            detail="Redacting raw warehouse rows and sanitizing the trace payload before retention.",
+        )
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name="Memory Sync",
+            detail="Persisting redacted trace, session history, and long-term memory candidates.",
+        )
         raw_trace["reasoning_details"] = list(working_memory.reasoning_details)
         trace = redacted_trace(raw_trace)
         memory_flush_notes = self.memory_factory.sync_turn(
@@ -145,6 +241,7 @@ class DSAgentPrototype:
             final,
             trace,
             reasoning_details=list(working_memory.reasoning_details),
+            workflow_steps=list(trace.get("workflow_steps", [])),
             memory_flush_notes=memory_flush_notes,
             frozen_memory_snapshot=working_memory.frozen_memory_snapshot.to_dict(),
             external_recall_block=working_memory.external_recall_block,
@@ -179,9 +276,11 @@ class DSAgentPrototype:
         context_token: str,
         runtime: DSToolRuntime,
         working_memory: WorkingMemoryEnvelope,
+        raw_trace: dict[str, object],
     ) -> tuple[Finding, list[dict[str, object]]]:
         working_memory.add_reasoning(f"Starting {sub_question.qid}: {sub_question.question}")
         events: list[dict[str, object]] = []
+        workflow_step_name = self._sub_question_step_name(sub_question)
         if sub_question.qid == "sq4":
             experiment = runtime.experiment_get_config("exp-bundle-floor-17")
             lark = runtime.lark_search_thread(bio.feature or "unknown", after="2026-04-20")
@@ -197,6 +296,13 @@ class DSAgentPrototype:
                 "Collected side-channel evidence from experiment config, dashboard snapshot, and synthetic Lark threads."
             )
             summary = "Experiment exp-bundle-floor-17 launched on 2026-04-23 and support reported returning-user confusion afterward."
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name=workflow_step_name,
+                detail=summary,
+                status="partial",
+            )
             return Finding(sub_question.qid, sub_question.question, sub_question.kind, "partial", summary, evidence), events
 
         metric = bio.metric or "gmv"
@@ -204,7 +310,15 @@ class DSAgentPrototype:
         events.append({"tool": "catalog_resolve", **table_result.to_dict()})
         if not table_result.ok:
             working_memory.add_reasoning(f"{sub_question.qid} stopped because catalog resolution failed.")
-            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", table_result.error or "Catalog failed", []), events
+            summary = table_result.error or "Catalog failed"
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name=workflow_step_name,
+                detail=summary,
+                status="refused",
+            )
+            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", summary, []), events
 
         table = table_result.data["table"]
         dimensions: tuple[str, ...] = ("segment",) if sub_question.qid == "sq2" else ()
@@ -223,16 +337,38 @@ class DSAgentPrototype:
         events.append({"tool": "sql_plan_validate", **validation.to_dict()})
         if not validation.ok:
             working_memory.add_reasoning(f"{sub_question.qid} stopped because SQL validation refused the request.")
-            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", validation.refusal_reason or validation.error or "Validation failed", []), events
+            summary = validation.refusal_reason or validation.error or "Validation failed"
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name=workflow_step_name,
+                detail=summary,
+                status="refused",
+            )
+            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", summary, []), events
 
         result = runtime.warehouse_query(validation.data["validated_query_id"])
         events.append({"tool": "warehouse_query", **result.to_dict()})
         if not result.ok:
             working_memory.add_reasoning(f"{sub_question.qid} stopped because the warehouse layer refused the validated handle.")
-            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", result.refusal_reason or "Warehouse refused", []), events
+            summary = result.refusal_reason or "Warehouse refused"
+            _record_workflow_step(
+                raw_trace,
+                working_memory,
+                step_name=workflow_step_name,
+                detail=summary,
+                status="refused",
+            )
+            return Finding(sub_question.qid, sub_question.question, sub_question.kind, "refused", summary, []), events
 
         summary = self._summarize_query_result(sub_question.qid, metric, result.data["rows"])
         working_memory.add_reasoning(f"{sub_question.qid} completed with an evidence-grounded summary.")
+        _record_workflow_step(
+            raw_trace,
+            working_memory,
+            step_name=workflow_step_name,
+            detail=summary,
+        )
         return (
             Finding(
                 sub_question.qid,
@@ -268,11 +404,12 @@ class DSAgentPrototype:
         caveats = list(bio.conflicts)
         if len(answered) < 3:
             caveats.append("Some sub-questions were unresolved in the prototype run.")
+        direct_answer = self._direct_answer(question, bio, findings)
 
         lines = [
             f"Question: {question}",
             "",
-            "Direct answer: Bundle Discount GMV dropped in the synthetic data mainly because returning users weakened after the 2026-04-23 pricing experiment.",
+            f"Direct answer: {direct_answer}",
             "",
             "Business Intent Object:",
             f"- feature: {bio.feature}",
@@ -305,6 +442,27 @@ class DSAgentPrototype:
                 lines.append(f"- {caveat}")
         return "\n".join(lines)
 
+    def _direct_answer(self, question: str, bio: BusinessIntentObject, findings: list[Finding]) -> str:
+        feature_label = bio.feature or "the feature"
+        metric_label = bio.metric or "the metric"
+        time_label = bio.time_window.get("label", str(bio.time_window)) if bio.time_window else "the analysis period"
+
+        answered = [f for f in findings if f.status == "answered"]
+        partial = [f for f in findings if f.status == "partial"]
+        refused = [f for f in findings if f.status == "refused"]
+
+        if refused and not answered:
+            return f"Analysis for {feature_label} {metric_label} was blocked; some required context was missing for {time_label}."
+
+        key_finding = answered[0].summary if answered else (partial[0].summary if partial else "no findings")
+        side_evidence = partial[0].summary if partial else None
+
+        parts = [f"For {feature_label}, {metric_label} over {time_label}: {key_finding}"]
+        if side_evidence and side_evidence != key_finding:
+            parts.append(f"Side-channel evidence: {side_evidence}")
+
+        return " ".join(parts)
+
     def _format_refusal(self, bio: BusinessIntentObject, clarify_question: str | None) -> str:
         unresolved = ", ".join(bio.unresolved_entities) or "context"
         return (
@@ -320,3 +478,45 @@ class DSAgentPrototype:
             "summary": finding.summary,
             "sql": finding.sql,
         }
+
+    def _prefetch_workflow_detail(self, bio: BusinessIntentObject, doc_ids: list[str]) -> str:
+        parts = []
+        if bio.feature:
+            parts.append(f"feature={bio.feature}")
+        if bio.metric:
+            parts.append(f"metric={bio.metric}")
+        if bio.time_window:
+            parts.append(f"time_window={bio.time_window.get('label', bio.time_window)}")
+        if doc_ids:
+            parts.append(f"docs={', '.join(doc_ids[:4])}")
+        if bio.unresolved_entities:
+            parts.append(f"unresolved={', '.join(bio.unresolved_entities)}")
+        parts.append(f"confidence={bio.confidence}")
+        return "Prefetch resolved " + "; ".join(parts) + "."
+
+    def _context_gate_detail(self, bio: BusinessIntentObject, *, context_token: bool) -> str:
+        if context_token:
+            return (
+                "Minted a context token because feature, metric, and time window "
+                f"were resolved for {bio.feature or 'unknown feature'} / {bio.metric or 'unknown metric'}."
+            )
+        unresolved = ", ".join(bio.unresolved_entities) or "insufficient context"
+        return f"No context token minted. Warehouse access failed closed because: {unresolved}."
+
+    def _sub_question_step_name(self, sub_question: SubQuestion) -> str:
+        labels = {
+            "sq1": "Sub-question SQ1 Baseline",
+            "sq2": "Sub-question SQ2 Segment",
+            "sq3": "Sub-question SQ3 Funnel",
+            "sq4": "Sub-question SQ4 Side Signals",
+        }
+        return labels.get(sub_question.qid, f"Sub-question {sub_question.qid.upper()}")
+
+    def _synthesis_workflow_detail(self, findings: list[Finding]) -> str:
+        answered = sum(1 for finding in findings if finding.status == "answered")
+        partial = sum(1 for finding in findings if finding.status == "partial")
+        refused = sum(1 for finding in findings if finding.status == "refused")
+        return (
+            "Synthesized the final answer from "
+            f"{len(findings)} findings ({answered} answered, {partial} partial, {refused} refused)."
+        )

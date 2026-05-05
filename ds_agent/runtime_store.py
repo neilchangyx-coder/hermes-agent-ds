@@ -10,11 +10,26 @@ from uuid import uuid4
 
 from ds_agent.domain import DEFAULT_DOMAIN
 from ds_agent.memory import DSKBMemoryProvider, PrefetchResult
-from ds_agent.models import QueryPlan, SessionSearchResult
+from ds_agent.models import QueryPlan, SessionSearchResult, append_workflow_step
 from ds_agent.tools import DSToolRuntime, redacted_trace, sanitize_for_memory
 
 HERMES_MEMORY_ENTRY_DELIMITER = "\n§\n"
-HERMES_MEMORY_CHAR_LIMIT = 2200
+DEFAULT_HERMES_MEMORY_CHAR_LIMIT = 2200
+DEFAULT_HERMES_USER_CHAR_LIMIT = 1375
+
+
+def _load_hermes_memory_limits() -> tuple[int, int]:
+    try:
+        from hermes_cli.config import load_config
+
+        config = load_config() or {}
+        memory_config = config.get("memory") or {}
+        memory_limit = int(memory_config.get("memory_char_limit", DEFAULT_HERMES_MEMORY_CHAR_LIMIT))
+        user_limit = int(memory_config.get("user_char_limit", DEFAULT_HERMES_USER_CHAR_LIMIT))
+    except Exception:
+        return DEFAULT_HERMES_MEMORY_CHAR_LIMIT, DEFAULT_HERMES_USER_CHAR_LIMIT
+
+    return max(1, memory_limit), max(1, user_limit)
 
 
 @dataclass
@@ -40,6 +55,20 @@ class DSRunState:
         self.raw_trace.setdefault("key_findings", []).append(sanitize_for_memory(finding))
         self.finalized_trace = None
 
+    def add_workflow_step(self, step_name: str, detail: str, status: str = "completed") -> dict[str, Any]:
+        workflow_steps = self.raw_trace.setdefault("workflow_steps", [])
+        if not isinstance(workflow_steps, list):
+            workflow_steps = []
+            self.raw_trace["workflow_steps"] = workflow_steps
+        step = append_workflow_step(
+            workflow_steps,
+            step_name=step_name,
+            detail=sanitize_for_memory(detail),
+            status=status,  # type: ignore[arg-type]
+        )
+        self.finalized_trace = None
+        return step.to_dict()
+
     def set_final_answer(self, final_answer: str) -> None:
         self.raw_trace["approved_final_answer"] = sanitize_for_memory(final_answer)
         self.finalized_trace = None
@@ -52,29 +81,40 @@ class DSRunState:
     def hermes_memory_entry(self) -> str:
         trace = self.trace()
         bio = trace.get("bio", {})
-        snapshot = trace.get("curated_snapshot", {})
+        if not isinstance(bio, dict):
+            bio = {}
         findings = trace.get("key_findings", [])
         finding_summaries = []
         for finding in findings:
             if isinstance(finding, dict):
                 summary = finding.get("summary") or finding.get("answer")
                 if summary:
-                    finding_summaries.append(str(summary))
-        return "\n".join(
-            [
-                "DS Analysis Agent run summary:",
-                f"- domain: {DEFAULT_DOMAIN.display_name} ({DEFAULT_DOMAIN.domain_id})",
-                f"- question: {self.question}",
-                f"- caller_user_id: {self.caller_user_id or '<missing>'}",
-                f"- feature: {bio.get('feature') if isinstance(bio, dict) else None}",
-                f"- metric: {bio.get('metric') if isinstance(bio, dict) else None}",
-                f"- time_window: {bio.get('time_window') if isinstance(bio, dict) else None}",
-                f"- confidence: {bio.get('confidence') if isinstance(bio, dict) else None}",
-                f"- curated_snapshot: {snapshot if isinstance(snapshot, dict) else {}}",
-                f"- key_findings: {finding_summaries[:4]}",
-                "- raw warehouse rows: not persisted; use DS tools to re-run under current caller identity.",
-            ]
-        )
+                    finding_summaries.append(str(summary)[:60])
+
+        window = bio.get("time_window")
+        if isinstance(window, dict):
+            window = window.get("label", "")
+        window = str(window or "").strip()
+
+        answer = str(trace.get("approved_final_answer") or "").strip()
+        # Strip the "Question: ...\n\nDirect answer: " preamble
+        if answer.startswith("Question:"):
+            for prefix in ("Direct answer: ", "Direct Answer: "):
+                idx = answer.find(prefix)
+                if idx >= 0:
+                    answer = answer[idx + len(prefix):]
+                    break
+        answer = answer[:150]
+
+        parts = [
+            f"DS run: {self.question}",
+            f"feature={bio.get('feature') or '?'} metric={bio.get('metric') or '?'} window={window} conf={bio.get('confidence', '?')}",
+        ]
+        if finding_summaries:
+            parts.append(f"findings: {'; '.join(finding_summaries[:3])}")
+        if answer:
+            parts.append(f"answer: {answer}")
+        return "\n".join(parts)
 
 
 @dataclass
@@ -117,6 +157,7 @@ class DSRuntimeStore:
                     "curated_snapshot": prefetch.curated_snapshot.to_dict(),
                     "tool_results": [],
                     "key_findings": [],
+                    "workflow_steps": [],
                 },
             )
             self.runs[ds_run_id] = state
@@ -145,10 +186,14 @@ class DSRuntimeStore:
 
     def persist_to_hermes_memory(self, ds_run_id: str) -> dict[str, Any]:
         content = self.hermes_memory_entry(ds_run_id)
+        memory_limit, user_limit = _load_hermes_memory_limits()
         try:
             from tools.memory_tool import MemoryStore
 
-            store = MemoryStore()
+            store = MemoryStore(
+                memory_char_limit=memory_limit,
+                user_char_limit=user_limit,
+            )
             store.load_from_disk()
             result = store.add("memory", content)
         except ModuleNotFoundError as exc:
@@ -164,7 +209,9 @@ class DSRuntimeStore:
 
         This keeps the DS Hermes smoke path runnable in sparse environments while
         still using the same MEMORY.md file location and delimiter semantics.
+        If the new entry exceeds capacity, evict the oldest entries until it fits.
         """
+        memory_limit, _ = _load_hermes_memory_limits()
 
         from hermes_constants import get_hermes_home
 
@@ -178,28 +225,36 @@ class DSRuntimeStore:
             return {
                 "success": True,
                 "added": False,
-                "usage": f"{usage}/{HERMES_MEMORY_CHAR_LIMIT}",
+                "usage": f"{usage}/{memory_limit}",
                 "fallback": reason,
             }
 
         new_entries = entries + [content]
         serialized = HERMES_MEMORY_ENTRY_DELIMITER.join(new_entries)
-        if len(serialized) > HERMES_MEMORY_CHAR_LIMIT:
-            usage = len(HERMES_MEMORY_ENTRY_DELIMITER.join(entries))
+        evicted = 0
+        while len(serialized) > memory_limit and len(new_entries) > 1:
+            new_entries = new_entries[1:]
+            evicted += 1
+            serialized = HERMES_MEMORY_ENTRY_DELIMITER.join(new_entries)
+
+        if len(serialized) > memory_limit:
             return {
                 "success": False,
-                "error": f"Memory at {usage}/{HERMES_MEMORY_CHAR_LIMIT} chars; DS summary would exceed the limit.",
+                "error": f"Single entry ({len(content)} chars) exceeds memory limit ({memory_limit}).",
                 "fallback": reason,
             }
 
         payload = serialized.strip()
         self._atomic_write(memory_path, payload + ("\n" if payload else ""))
-        return {
+        result: dict[str, Any] = {
             "success": True,
             "added": True,
-            "usage": f"{len(serialized)}/{HERMES_MEMORY_CHAR_LIMIT}",
+            "usage": f"{len(serialized)}/{memory_limit}",
             "fallback": reason,
         }
+        if evicted:
+            result["evicted"] = evicted
+        return result
 
     @staticmethod
     def _read_memory_entries(path: Path) -> list[str]:

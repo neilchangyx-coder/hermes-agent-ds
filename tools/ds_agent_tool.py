@@ -18,17 +18,47 @@ def _tool_error(message: str, refusal_reason: str | None = None) -> str:
     return _json(payload)
 
 
+def _attach_workflow_step(payload: dict[str, Any], workflow_step: dict[str, Any] | None) -> str:
+    if workflow_step:
+        payload["workflow_step"] = workflow_step
+    return _json(payload)
+
+
+def _bio_scope_summary(bio: dict[str, Any]) -> str:
+    feature = str(bio.get("feature") or "unknown")
+    metric = str(bio.get("metric") or "unknown")
+    time_window = bio.get("time_window") or {}
+    if isinstance(time_window, dict):
+        time_label = str(time_window.get("label") or time_window or "{}")
+    else:
+        time_label = str(time_window)
+    return f"feature={feature}, metric={metric}, time_window={time_label}"
+
+
 def ds_context_build(question: str, caller_user_id: str | None = None, kb_available: bool = True) -> str:
     """Create a DS run, reconstruct business intent, and mint a context token."""
 
     state = STORE.create_run(question, caller_user_id=caller_user_id, kb_available=kb_available)
     prefetch = state.prefetch
+    bio_payload = prefetch.bio.to_dict()
+    if prefetch.context_token:
+        workflow_step = state.add_workflow_step(
+            "Context Build",
+            f"Reconstructed business intent and minted a context token for {_bio_scope_summary(bio_payload)}.",
+        )
+    else:
+        unresolved = ", ".join(prefetch.bio.unresolved_entities) or "context unavailable"
+        workflow_step = state.add_workflow_step(
+            "Context Build",
+            f"Did not mint a context token for {_bio_scope_summary(bio_payload)}. unresolved={unresolved}.",
+            status="refused",
+        )
     payload = {
         "ok": prefetch.context_token is not None,
         "data": {
             "ds_run_id": state.ds_run_id,
             "caller_user_id": state.caller_user_id,
-            "bio": prefetch.bio.to_dict(),
+            "bio": bio_payload,
             "curated_snapshot": prefetch.curated_snapshot.to_dict(),
             "context_token": prefetch.context_token.token if prefetch.context_token else None,
             "retrieved_doc_ids": [doc.doc_id for doc in prefetch.retrieved_docs],
@@ -37,7 +67,7 @@ def ds_context_build(question: str, caller_user_id: str | None = None, kb_availa
     }
     if not prefetch.context_token:
         payload["refusal_reason"] = "missing_context_token"
-    return _json(payload)
+    return _attach_workflow_step(payload, workflow_step)
 
 
 def ds_catalog_resolve(ds_run_id: str, business_term: str, kind: str = "metric") -> str:
@@ -47,7 +77,21 @@ def ds_catalog_resolve(ds_run_id: str, business_term: str, kind: str = "metric")
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.catalog_resolve(business_term, kind)
     state.add_tool_event("catalog_resolve", result.to_dict())
-    return _json(result.to_dict())
+    if result.ok:
+        workflow_step = state.add_workflow_step(
+            "Catalog Resolve",
+            f"Resolved {kind} '{business_term}' → {result.data.get('table')}::{result.data.get('column', result.data.get('name'))} [{business_term}].",
+        )
+    else:
+        workflow_step = state.add_workflow_step(
+            "Catalog Resolve",
+            result.error or f"Failed to resolve {kind} '{business_term}'.",
+            status="refused",
+        )
+    payload = result.to_dict()
+    if isinstance(payload, dict):
+        return _attach_workflow_step(payload, workflow_step)
+    return _json({"ok": False, "error": "Invalid catalog resolve payload"})
 
 
 def ds_sql_plan_validate(ds_run_id: str, plan: dict[str, Any], context_token: str | None = None) -> str:
@@ -57,7 +101,21 @@ def ds_sql_plan_validate(ds_run_id: str, plan: dict[str, Any], context_token: st
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.sql_plan_validate(query_plan_from_dict(plan), context_token)
     state.add_tool_event("sql_plan_validate", result.to_dict())
-    return _json(result.to_dict())
+    if result.ok:
+        workflow_step = state.add_workflow_step(
+            "SQL Plan Validation",
+            f"Validated {plan.get('metric')} on {plan.get('table')} → {result.data.get('validated_query_id')} [{plan.get('metric')}].",
+        )
+    else:
+        workflow_step = state.add_workflow_step(
+            "SQL Plan Validation",
+            result.refusal_reason or result.error or "SQL plan validation failed.",
+            status="refused",
+        )
+    payload = result.to_dict()
+    if isinstance(payload, dict):
+        return _attach_workflow_step(payload, workflow_step)
+    return _json({"ok": False, "error": "Invalid SQL plan validation payload"})
 
 
 def ds_warehouse_query(ds_run_id: str, validated_query_id: str) -> str:
@@ -67,7 +125,21 @@ def ds_warehouse_query(ds_run_id: str, validated_query_id: str) -> str:
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.warehouse_query(validated_query_id)
     state.add_tool_event("warehouse_query", result.to_dict())
-    return _json(result.to_dict())
+    if result.ok:
+        workflow_step = state.add_workflow_step(
+            "Warehouse Query",
+            f"Queried {validated_query_id} → {result.data.get('row_count', 0)} row(s).",
+        )
+    else:
+        workflow_step = state.add_workflow_step(
+            "Warehouse Query",
+            result.refusal_reason or result.error or "Warehouse query failed.",
+            status="refused",
+        )
+    payload = result.to_dict()
+    if isinstance(payload, dict):
+        return _attach_workflow_step(payload, workflow_step)
+    return _json({"ok": False, "error": "Invalid warehouse query payload"})
 
 
 def ds_side_channel_lookup(ds_run_id: str, kind: str, id_or_feature: str, after: str | None = None) -> str:
@@ -87,7 +159,22 @@ def ds_side_channel_lookup(ds_run_id: str, kind: str, id_or_feature: str, after:
     else:
         return _tool_error(f"Unknown side-channel kind: {kind}")
     state.add_tool_event(tool_name, result.to_dict())
-    return _json(result.to_dict())
+    if result.ok:
+        summary = f"Fetched {kind} side-channel evidence for '{id_or_feature}'."
+        if kind == "lark":
+            threads = result.data.get("threads", []) if isinstance(result.data, dict) else []
+            summary = f"Fetched {len(threads)} Lark thread(s) for '{id_or_feature}'."
+        workflow_step = state.add_workflow_step("Side Channel Lookup", summary)
+    else:
+        workflow_step = state.add_workflow_step(
+            "Side Channel Lookup",
+            result.error or f"{kind} lookup failed for '{id_or_feature}'.",
+            status="refused",
+        )
+    payload = result.to_dict()
+    if isinstance(payload, dict):
+        return _attach_workflow_step(payload, workflow_step)
+    return _json({"ok": False, "error": "Invalid side-channel payload"})
 
 
 def ds_record_finding(ds_run_id: str, finding: dict[str, Any]) -> str:
@@ -96,17 +183,32 @@ def ds_record_finding(ds_run_id: str, finding: dict[str, Any]) -> str:
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
     state.add_finding(finding)
-    return _json({"ok": True, "data": {"recorded": True, "ds_run_id": ds_run_id}})
+    qid = finding.get("sub_question_id") or finding.get("qid") or "unknown"
+    finding_status = str(finding.get("status", "")).strip().lower() or "answered"
+    workflow_step = state.add_workflow_step(
+        "Finding Recorded",
+        f"{qid}: {finding_status}.",
+        status="partial" if finding_status == "partial" else "completed",
+    )
+    return _attach_workflow_step(
+        {"ok": True, "data": {"recorded": True, "ds_run_id": ds_run_id}},
+        workflow_step,
+    )
 
 
 def ds_trace_get(ds_run_id: str, final_answer: str | None = None, persist_to_hermes_memory: bool = True) -> str:
     try:
+        state = STORE.require_run(ds_run_id)
+        workflow_step = state.add_workflow_step(
+            "Trace Finalization",
+            "Redacting the DS trace and preparing Hermes memory handoff.",
+        )
         trace = STORE.record_trace(ds_run_id, final_answer=final_answer)
         hermes_memory_entry = STORE.hermes_memory_entry(ds_run_id)
         memory_result = STORE.persist_to_hermes_memory(ds_run_id) if persist_to_hermes_memory else {"success": False, "skipped": True}
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
-    return _json(
+    return _attach_workflow_step(
         {
             "ok": True,
             "data": {
@@ -120,7 +222,8 @@ def ds_trace_get(ds_run_id: str, final_answer: str | None = None, persist_to_her
                     "action='add', target='memory', content=hermes_memory_entry."
                 ),
             },
-        }
+        },
+        workflow_step,
     )
 
 
@@ -147,7 +250,13 @@ registry.register(
     toolset="ds_analysis",
     schema={
         "name": "ds_context_build",
-        "description": "Prototype DS agent: reconstruct business intent, create a DS run, and mint a context_token before analysis.",
+        "description": (
+            "Prototype DS agent: reconstruct business intent, create a DS run, and "
+            "mint a context_token before warehouse analysis. If no context_token is "
+            "returned, warehouse access is blocked, but the same ds_run_id can still "
+            "be used with ds_side_channel_lookup for a clearly-labeled provisional "
+            "answer from experiment, dashboard, and Lark evidence."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -249,7 +358,12 @@ registry.register(
     toolset="ds_analysis",
     schema={
         "name": "ds_side_channel_lookup",
-        "description": "Fetch synthetic dashboard, experiment, or Lark side-channel evidence for a DS run.",
+        "description": (
+            "Fetch synthetic dashboard, experiment, or Lark side-channel evidence "
+            "for a DS run. This is valid even when ds_context_build did not mint a "
+            "context_token; use it for provisional no-SQL answers when scope is "
+            "partially known."
+        ),
         "parameters": {
             "type": "object",
             "properties": {

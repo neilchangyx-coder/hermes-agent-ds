@@ -53,6 +53,10 @@ python -B -m ds_agent.smoke_test
 python -B -m ds_agent.hybrid_smoke_test
 ```
 
+The standalone CLI now prints a numbered workflow log before the final answer
+so you can demo the DS process step by step. `--json` includes the same data in
+`workflow_steps`.
+
 The default question is:
 
 ```text
