@@ -189,8 +189,10 @@ In Hermes mode, `ds_agent/hermes_agent.py`:
 - asks the main agent to call `ds_context_build` first
 - asks it to use `delegate_task` for child analysts
 - lets children call the DS tool wrappers in `tools/ds_agent_tool.py`
-- calls `ds_trace_get(..., persist_to_hermes_memory=true)`, which writes the
-  compact `hermes_memory_entry` to Hermes built-in memory for future turns
+- calls `ds_trace_get(...)` to finalize the redacted trace; by default this
+  does not write Hermes built-in long-term memory
+- only uses `persist_to_hermes_memory=true` when the user explicitly asks to
+  remember/save the finding or an approved memory-review flow authorizes it
 
 Use this to inspect the exact prompt without making an LLM call:
 

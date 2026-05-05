@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -34,6 +35,7 @@ def _make_runner():
         thread_sessions_per_user=False,
     )
     runner._running_agents = {}
+    runner._pending_ds_clarifications = {}
     runner._agent_cache = {}
     runner._agent_cache_lock = None
     runner._evict_cached_agent = MagicMock()
@@ -101,6 +103,33 @@ def test_apply_ds_session_routing_reuses_ds_lane_while_run_is_active(monkeypatch
     runner._apply_ds_session_routing(event, event.source)
 
     assert getattr(event.source, "_session_key_suffix", "") == "ds"
+
+
+def test_apply_ds_session_routing_reuses_ds_lane_for_pending_clarification(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    runner = _make_runner()
+    event = _make_event("last week")
+    runner._pending_ds_clarifications["agent:main:feishu:dm:oc_room_1"] = time.monotonic() + 60
+
+    runner._apply_ds_session_routing(event, event.source)
+
+    assert getattr(event.source, "_session_key_suffix", "") == "ds"
+    assert getattr(event, "_force_ds_followup", False) is True
+    assert "agent:main:feishu:dm:oc_room_1" not in runner._pending_ds_clarifications
+
+
+def test_apply_ds_session_routing_reuses_ds_lane_for_pending_clarification_with_ds_command(monkeypatch):
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    runner = _make_runner()
+    event = _make_event("/ds last week")
+    runner._pending_ds_clarifications["agent:main:feishu:dm:oc_room_1"] = time.monotonic() + 60
+
+    runner._apply_ds_session_routing(event, event.source)
+
+    assert getattr(event.source, "_session_key_suffix", "") == "ds"
+    assert getattr(event, "_force_ds_followup", False) is True
+    assert getattr(event, "_force_new_gateway_session", False) is False
+    assert "agent:main:feishu:dm:oc_room_1" not in runner._pending_ds_clarifications
 
 
 def test_get_session_entry_for_event_forces_new_ds_session():

@@ -112,20 +112,25 @@ def main() -> int:
     }
     recorded = _loads(ds_tools.ds_record_finding(ds_run_id, finding))
     assert recorded["ok"]
-    trace = _loads(ds_tools.ds_trace_get(ds_run_id, final_answer="Returning users explain the drop."))
+    trace = _loads(
+        ds_tools.ds_trace_get(
+            ds_run_id,
+            final_answer="Returning users explain the drop.",
+            persist_to_hermes_memory=True,
+        )
+    )
     assert trace["ok"]
     trace_text = json.dumps(trace)
     assert "<redacted:" in trace_text
     assert '"rows": [{' not in trace_text
     memory_entry = trace["data"]["hermes_memory_entry"]
-    assert "DS Analysis Agent run summary" in memory_entry
+    assert "DS run:" in memory_entry
     assert "Returning users explain most" in memory_entry
-    assert "raw warehouse rows: not persisted" in memory_entry
-    assert trace["data"]["memory_instruction"].startswith("This tool writes")
+    assert trace["data"]["memory_instruction"].startswith("This tool always returns")
     assert trace["data"]["hermes_memory_result"]["success"]
     memory_file = Path(temp_home.name) / "memories" / "MEMORY.md"
     assert memory_file.exists()
-    assert "DS Analysis Agent run summary" in memory_file.read_text(encoding="utf-8")
+    assert "DS run:" in memory_file.read_text(encoding="utf-8")
 
     same_caller = _loads(ds_tools.ds_session_search("returning users GMV", "demo.ds@example.com"))
     assert not same_caller["data"]["results"]

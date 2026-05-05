@@ -96,7 +96,7 @@ class DSKBMemoryProvider:
         bio = self._build_bio(question, docs)
         snapshot = self._build_curated_snapshot(docs, bio)
         if bio.confidence < self.confidence_threshold or bio.unresolved_entities:
-            clarify = "Which feature, metric, and time window should I use for this analysis?"
+            clarify = self._build_clarify_question(bio)
             return PrefetchResult(bio=bio, context_token=None, retrieved_docs=docs, curated_snapshot=snapshot, clarify_question=clarify)
 
         raw = json.dumps(bio.to_dict(), sort_keys=True)
@@ -128,6 +128,81 @@ class DSKBMemoryProvider:
             if overlap > 0:
                 scored.append((score, doc))
         return [doc for _, doc in sorted(scored, key=lambda item: (-item[0], item[1].doc_id))[:limit]]
+
+    def _build_clarify_question(self, bio: BusinessIntentObject) -> str:
+        unresolved = list(bio.unresolved_entities)
+        feature_label = self._feature_label(bio.feature)
+        metric_label = self._metric_label(bio.metric)
+        time_label = str(bio.time_window.get("label") or "").strip() if bio.time_window else ""
+
+        if unresolved == ["time_window"]:
+            if feature_label and metric_label:
+                return (
+                    f"Which time window should I use for {feature_label} {metric_label} performance? "
+                    "For example, a specific day, last week, or April 2026."
+                )
+            if feature_label:
+                return (
+                    f"Which time window should I use for {feature_label} performance? "
+                    "For example, a specific day, last week, or April 2026."
+                )
+            return "Which time window should I use for this analysis? For example, a specific day, last week, or April 2026."
+
+        if unresolved == ["metric"]:
+            if feature_label and time_label:
+                return f"Which metric should I use for {feature_label} during {time_label}?"
+            if feature_label:
+                return f"Which metric should I use for {feature_label}?"
+            return "Which metric should I use for this analysis?"
+
+        if unresolved == ["feature"]:
+            if metric_label and time_label:
+                return f"Which feature should I analyze for {metric_label} during {time_label}?"
+            if metric_label:
+                return f"Which feature should I analyze for {metric_label}?"
+            return "Which feature should I analyze?"
+
+        if set(unresolved) == {"metric", "time_window"}:
+            if feature_label:
+                return (
+                    f"Which metric and time window should I use for {feature_label}? "
+                    "For example, GMV last week or checkout conversion in April 2026."
+                )
+            return "Which metric and time window should I use for this analysis?"
+
+        if set(unresolved) == {"feature", "time_window"}:
+            if metric_label:
+                return (
+                    f"Which feature and time window should I use for {metric_label}? "
+                    "For example, Flash Sale last week or Bundle Discount in April 2026."
+                )
+            return "Which feature and time window should I use for this analysis?"
+
+        if set(unresolved) == {"feature", "metric"}:
+            if time_label:
+                return f"Which feature and metric should I use for {time_label}?"
+            return "Which feature and metric should I use for this analysis?"
+
+        return "Which feature, metric, and time window should I use for this analysis?"
+
+    def _feature_label(self, feature: str | None) -> str:
+        if not feature:
+            return ""
+        return str(feature).replace("_", " ").strip().title()
+
+    def _metric_label(self, metric: str | None) -> str:
+        if not metric:
+            return ""
+        acronyms = {
+            "aov": "AOV",
+            "ctr": "CTR",
+            "cvr": "CVR",
+            "dau": "DAU",
+            "gmv": "GMV",
+            "mau": "MAU",
+        }
+        metric_key = str(metric).strip().lower()
+        return acronyms.get(metric_key, metric_key.replace("_", " "))
 
     def _build_bio(self, question: str, docs: list[Document]) -> BusinessIntentObject:
         q = question.lower()

@@ -960,6 +960,7 @@ class GatewayRunner:
         self._pending_native_image_paths_by_session: Dict[str, List[str]] = {}
         self._busy_ack_ts: Dict[str, float] = {}  # last busy-ack timestamp per session (debounce)
         self._session_run_generation: Dict[str, int] = {}
+        self._pending_ds_clarifications: Dict[str, float] = {}
 
         # Cache AIAgent instances per session to preserve prompt caching.
         # Without this, a new AIAgent is created per message, rebuilding the
@@ -1357,12 +1358,26 @@ class GatewayRunner:
         force_command = bool(getattr(event, "_force_ds_gateway", False))
         if command == DS_GATEWAY_COMMAND:
             force_command = bool(command_args)
+        force_followup = bool(getattr(event, "_force_ds_followup", False))
+        base_session_key = self._session_key_for_source(source)
+        pending_until = float(self._pending_ds_clarifications.get(base_session_key, 0.0) or 0.0)
+        if pending_until and pending_until <= time.monotonic():
+            self._pending_ds_clarifications.pop(base_session_key, None)
+            pending_until = 0.0
+        if pending_until and not force_followup:
+            is_plain_followup = not force_command and not command
+            is_ds_command_followup = command == DS_GATEWAY_COMMAND and bool(command_args)
+            if is_plain_followup or is_ds_command_followup:
+                force_followup = True
+                self._pending_ds_clarifications.pop(base_session_key, None)
+                setattr(event, "_force_ds_followup", True)
 
         try:
             session_policy = resolve_gateway_ds_session_policy(
                 source=source,
                 user_config=_load_gateway_config(),
                 force_command=force_command,
+                force_followup=force_followup,
                 question=command_args,
             )
         except Exception as exc:
@@ -1378,7 +1393,6 @@ class GatewayRunner:
         # When a one-shot /ds run is already active for this chat, keep
         # follow-up control messages (for example /stop or queued text) on the
         # same DS lane so the normal chat session does not race it.
-        base_session_key = self._session_key_for_source(source)
         ds_session_key = f"{base_session_key}:{DS_GATEWAY_SESSION_SUFFIX}"
         if ds_session_key in getattr(self, "_running_agents", {}):
             setattr(source, "_session_key_suffix", DS_GATEWAY_SESSION_SUFFIX)
@@ -6119,6 +6133,7 @@ class GatewayRunner:
                 source=source,
                 user_config=_load_gateway_config(),
                 force_command=bool(getattr(event, "_force_ds_gateway", False)),
+                force_followup=bool(getattr(event, "_force_ds_followup", False)),
             )
             if ds_route.active:
                 message_text = ds_route.user_message
@@ -12937,6 +12952,29 @@ class GatewayRunner:
                         final_response = _augmented
                 except Exception:
                     logger.debug("Failed to append DS workflow log", exc_info=True)
+
+            if forced_ds_mode and session_key:
+                try:
+                    from ds_agent.hermes_agent import extract_ds_clarification_request
+
+                    _messages = result_holder[0].get("messages", []) if result_holder[0] else []
+                    _clarify = extract_ds_clarification_request(_messages)
+                    _suffix = ":ds"
+                    _base_session_key = (
+                        session_key[: -len(_suffix)]
+                        if session_key.endswith(_suffix)
+                        else session_key
+                    )
+                    if _clarify.get("clarify_question"):
+                        self._pending_ds_clarifications[_base_session_key] = time.monotonic() + 15 * 60
+                        logger.info(
+                            "Recorded pending DS clarification follow-up for session %s",
+                            _base_session_key,
+                        )
+                    else:
+                        self._pending_ds_clarifications.pop(_base_session_key, None)
+                except Exception:
+                    logger.debug("Failed to update pending DS clarification state", exc_info=True)
 
             return {
                 "final_response": final_response,

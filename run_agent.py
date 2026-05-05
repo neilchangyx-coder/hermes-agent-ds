@@ -148,6 +148,7 @@ from agent.model_metadata import (
 from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
+from agent.provider_limiter import provider_limiter
 from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
 from agent.codex_responses_adapter import (
@@ -1004,6 +1005,10 @@ class AIAgent:
                 remain skipped.
         """
         _install_safe_stdio()
+        try:
+            provider_limiter.load_config()
+        except Exception:
+            pass
 
         self.model = model
         self.max_iterations = max_iterations
@@ -2535,8 +2540,15 @@ class AIAgent:
         if not str(tool_name or "").startswith("ds_"):
             return
         try:
-            from ds_agent.hermes_agent import format_ds_workflow_step_line
+            from ds_agent.hermes_agent import (
+                extract_ds_memory_layers_from_payload,
+                extract_ds_trace_context_from_payload,
+                extract_ds_workflow_step_from_payload,
+                format_ds_workflow_step_line,
+                get_ds_workflow_section,
+            )
 
+            step = extract_ds_workflow_step_from_payload(function_result)
             step_line = format_ds_workflow_step_line(function_result)
         except Exception:
             logger.debug("Failed to format DS workflow step for %s", tool_name, exc_info=True)
@@ -2545,9 +2557,88 @@ class AIAgent:
         if not step_line:
             return
         try:
+            step_no = int(step.get("step_no", 0)) if isinstance(step, dict) else 0
+            if step_no <= 1 or str(tool_name or "") == "ds_context_build":
+                self._last_ds_workflow_section = None
+            section_key, section_title = get_ds_workflow_section(step if isinstance(step, dict) else {})
+            if getattr(self, "_last_ds_workflow_section", None) != section_key:
+                self._last_ds_workflow_section = section_key
+                self._vprint(f"{self.log_prefix}━━ {section_title} ━━", force=True)
             self._vprint(f"{self.log_prefix}🧭 DS {step_line}", force=True)
         except Exception:
             pass
+
+        if str(tool_name or "") == "ds_context_build":
+            try:
+                _ctx = extract_ds_trace_context_from_payload(function_result)
+                _payload = json.loads(str(function_result or "{}"))
+                _data = _payload.get("data", {}) if isinstance(_payload, dict) else {}
+                _context_token = str(_data.get("context_token") or "").strip()
+                _scratchpad = []
+                if _ctx.get("ds_run_id"):
+                    _scratchpad.append(f"ds_run_id={_ctx['ds_run_id']}")
+                if _ctx.get("session_id"):
+                    _scratchpad.append(f"session_id={_ctx['session_id']}")
+                if _ctx.get("turn_id"):
+                    _scratchpad.append(f"turn_id={_ctx['turn_id']}")
+                if _ctx.get("caller_user_id"):
+                    _scratchpad.append(f"caller={_ctx['caller_user_id']}")
+                if _context_token:
+                    _scratchpad.append(f"context_token={_context_token[:18]}...")
+                if _scratchpad:
+                    self._vprint(
+                        f"{self.log_prefix}🧠 Layer 1 / Current Working Memory: " + "  ".join(_scratchpad),
+                        force=True,
+                    )
+            except Exception:
+                pass
+
+        if str(tool_name or "") == "ds_trace_get":
+            try:
+                import json as _json
+                from ds_agent.hermes_agent import extract_ds_memory_layers_from_payload
+                _payload = _json.loads(str(function_result or "{}"))
+                _mem = _payload.get("data", {}).get("hermes_memory_entry", "")
+                _result = _payload.get("data", {}).get("hermes_memory_result", {})
+                _layers = extract_ds_memory_layers_from_payload(function_result)
+                for _layer_key in (
+                    "layer3_session_history",
+                    "layer2_builtin_long_term_memory",
+                ):
+                    _layer = _layers.get(_layer_key, {})
+                    if not _layer:
+                        continue
+                    _label = _layer.get("label", _layer_key)
+                    _status = str(_layer.get("status") or "").lower()
+                    _detail = str(_layer.get("detail") or "").strip()
+                    _line = f"{self.log_prefix}🗂️ DS {_label}: {_status}"
+                    if _detail:
+                        _line += f" - {_detail}"
+                    self._vprint(_line, force=True)
+                if _mem:
+                    self._vprint(
+                        f"{self.log_prefix}📝 Layer 2 / Built-in Long-term Memory candidate:",
+                        force=True,
+                    )
+                    for _line in str(_mem).strip().split("\n"):
+                        self._vprint(f"{self.log_prefix}📝 DS mem: {_line}", force=True)
+                if _result:
+                    _skipped = bool(_result.get("skipped"))
+                    _ok = _result.get("success", False)
+                    _usage = _result.get("usage", "")
+                    _evicted = _result.get("evicted", 0)
+                    if _skipped:
+                        _tag = "skipped"
+                    else:
+                        _tag = "ok" if _ok else "FAILED"
+                    _msg = f"{self.log_prefix}📝 DS mem write: {_tag}"
+                    if _usage:
+                        _msg += f" ({_usage})"
+                    if _evicted:
+                        _msg += f" evicted={_evicted}"
+                    self._vprint(_msg, force=True)
+            except Exception:
+                pass
 
     def _emit_warning(self, message: str) -> None:
         """Emit a user-visible warning through the same status plumbing.
@@ -2565,6 +2656,62 @@ class AIAgent:
                 self.status_callback("warn", message)
             except Exception:
                 logger.debug("status_callback error in _emit_warning", exc_info=True)
+
+    def _provider_limiter_provider_name(self) -> str:
+        """Return the limiter provider key for the active runtime."""
+
+        provider_name = str(self.provider or "").strip().lower()
+        base_url_hostname = str(getattr(self, "_base_url_hostname", "") or "").strip().lower()
+        if provider_name:
+            return provider_name
+        if self.api_mode == "anthropic_messages" or base_url_hostname == "api.anthropic.com":
+            return "anthropic"
+        if base_url_host_matches(self.base_url, "openrouter.ai"):
+            return "openrouter"
+        return ""
+
+    def _provider_limiter_key(self) -> str:
+        """Return a stable, non-secret fingerprint for per-key limiter buckets."""
+
+        client_kwargs = getattr(self, "_client_kwargs", None) or {}
+        if not isinstance(client_kwargs, dict):
+            client_kwargs = {}
+        token = str(
+            getattr(self, "api_key", "")
+            or getattr(self, "_anthropic_api_key", "")
+            or client_kwargs.get("api_key", "")
+            or ""
+        ).strip()
+        if not token:
+            return "anonymous"
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()[:16]
+
+    def _estimate_provider_request_tokens(self, api_kwargs: dict | None) -> int:
+        """Estimate total request pressure for provider-side TPM throttling."""
+
+        if not isinstance(api_kwargs, dict):
+            return 0
+
+        total_chars = 0
+        for key in ("system", "instructions", "messages", "input", "tools"):
+            value = api_kwargs.get(key)
+            if value:
+                total_chars += len(str(value))
+
+        approx_input_tokens = max(0, (total_chars + 3) // 4)
+
+        output_cap = (
+            api_kwargs.get("max_output_tokens")
+            or api_kwargs.get("max_completion_tokens")
+            or api_kwargs.get("max_tokens")
+            or 0
+        )
+        try:
+            approx_output_tokens = max(0, int(output_cap))
+        except (TypeError, ValueError):
+            approx_output_tokens = 0
+
+        return approx_input_tokens + approx_output_tokens
 
     def _emit_auxiliary_failure(self, task: str, exc: BaseException) -> None:
         """Surface a compact warning for failed auxiliary work."""
@@ -6351,54 +6498,62 @@ class AIAgent:
         """
         result = {"response": None, "error": None}
         request_client_holder = {"client": None}
+        limiter_provider = self._provider_limiter_provider_name()
+        limiter_key = self._provider_limiter_key()
+        limiter_estimated_tokens = self._estimate_provider_request_tokens(api_kwargs)
 
         def _call():
             try:
-                if self.api_mode == "codex_responses":
-                    request_client_holder["client"] = self._create_request_openai_client(
-                        reason="codex_stream_request",
-                        api_kwargs=api_kwargs,
-                    )
-                    if self._should_stream_codex_responses():
-                        result["response"] = self._run_codex_stream(
-                            api_kwargs,
-                            client=request_client_holder["client"],
-                            on_first_delta=getattr(self, "_codex_on_first_delta", None),
+                with provider_limiter.gate(
+                    limiter_provider,
+                    limiter_key,
+                    limiter_estimated_tokens,
+                ):
+                    if self.api_mode == "codex_responses":
+                        request_client_holder["client"] = self._create_request_openai_client(
+                            reason="codex_stream_request",
+                            api_kwargs=api_kwargs,
                         )
+                        if self._should_stream_codex_responses():
+                            result["response"] = self._run_codex_stream(
+                                api_kwargs,
+                                client=request_client_holder["client"],
+                                on_first_delta=getattr(self, "_codex_on_first_delta", None),
+                            )
+                        else:
+                            self._touch_activity("waiting for provider response (responses.create)")
+                            result["response"] = request_client_holder["client"].responses.create(**api_kwargs)
+                    elif self.api_mode == "anthropic_messages":
+                        result["response"] = self._anthropic_messages_create(api_kwargs)
+                    elif self.api_mode == "bedrock_converse":
+                        # Bedrock uses boto3 directly — no OpenAI client needed.
+                        # normalize_converse_response produces an OpenAI-compatible
+                        # SimpleNamespace so the rest of the agent loop can treat
+                        # bedrock responses like chat_completions responses.
+                        from agent.bedrock_adapter import (
+                            _get_bedrock_runtime_client,
+                            invalidate_runtime_client,
+                            is_stale_connection_error,
+                            normalize_converse_response,
+                        )
+                        region = api_kwargs.pop("__bedrock_region__", "us-east-1")
+                        api_kwargs.pop("__bedrock_converse__", None)
+                        client = _get_bedrock_runtime_client(region)
+                        try:
+                            raw_response = client.converse(**api_kwargs)
+                        except Exception as _bedrock_exc:
+                            # Evict the cached client on stale-connection failures
+                            # so the outer retry loop builds a fresh client/pool.
+                            if is_stale_connection_error(_bedrock_exc):
+                                invalidate_runtime_client(region)
+                            raise
+                        result["response"] = normalize_converse_response(raw_response)
                     else:
-                        self._touch_activity("waiting for provider response (responses.create)")
-                        result["response"] = request_client_holder["client"].responses.create(**api_kwargs)
-                elif self.api_mode == "anthropic_messages":
-                    result["response"] = self._anthropic_messages_create(api_kwargs)
-                elif self.api_mode == "bedrock_converse":
-                    # Bedrock uses boto3 directly — no OpenAI client needed.
-                    # normalize_converse_response produces an OpenAI-compatible
-                    # SimpleNamespace so the rest of the agent loop can treat
-                    # bedrock responses like chat_completions responses.
-                    from agent.bedrock_adapter import (
-                        _get_bedrock_runtime_client,
-                        invalidate_runtime_client,
-                        is_stale_connection_error,
-                        normalize_converse_response,
-                    )
-                    region = api_kwargs.pop("__bedrock_region__", "us-east-1")
-                    api_kwargs.pop("__bedrock_converse__", None)
-                    client = _get_bedrock_runtime_client(region)
-                    try:
-                        raw_response = client.converse(**api_kwargs)
-                    except Exception as _bedrock_exc:
-                        # Evict the cached client on stale-connection failures
-                        # so the outer retry loop builds a fresh client/pool.
-                        if is_stale_connection_error(_bedrock_exc):
-                            invalidate_runtime_client(region)
-                        raise
-                    result["response"] = normalize_converse_response(raw_response)
-                else:
-                    request_client_holder["client"] = self._create_request_openai_client(
-                        reason="chat_completion_request",
-                        api_kwargs=api_kwargs,
-                    )
-                    result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
+                        request_client_holder["client"] = self._create_request_openai_client(
+                            reason="chat_completion_request",
+                            api_kwargs=api_kwargs,
+                        )
+                        result["response"] = request_client_holder["client"].chat.completions.create(**api_kwargs)
             except Exception as e:
                 result["error"] = e
             finally:
@@ -6681,35 +6836,40 @@ class AIAgent:
                     region = api_kwargs.pop("__bedrock_region__", "us-east-1")
                     api_kwargs.pop("__bedrock_converse__", None)
                     client = _get_bedrock_runtime_client(region)
-                    try:
-                        raw_response = client.converse_stream(**api_kwargs)
-                    except Exception as _bedrock_exc:
-                        # Evict the cached client on stale-connection failures
-                        # so the outer retry loop builds a fresh client/pool.
-                        if is_stale_connection_error(_bedrock_exc):
-                            invalidate_runtime_client(region)
-                        raise
+                    with provider_limiter.gate(
+                        self._provider_limiter_provider_name(),
+                        self._provider_limiter_key(),
+                        self._estimate_provider_request_tokens(api_kwargs),
+                    ):
+                        try:
+                            raw_response = client.converse_stream(**api_kwargs)
+                        except Exception as _bedrock_exc:
+                            # Evict the cached client on stale-connection failures
+                            # so the outer retry loop builds a fresh client/pool.
+                            if is_stale_connection_error(_bedrock_exc):
+                                invalidate_runtime_client(region)
+                            raise
 
-                    def _on_text(text):
-                        _fire_first()
-                        self._fire_stream_delta(text)
-                        deltas_were_sent["yes"] = True
+                        def _on_text(text):
+                            _fire_first()
+                            self._fire_stream_delta(text)
+                            deltas_were_sent["yes"] = True
 
-                    def _on_tool(name):
-                        _fire_first()
-                        self._fire_tool_gen_started(name)
+                        def _on_tool(name):
+                            _fire_first()
+                            self._fire_tool_gen_started(name)
 
-                    def _on_reasoning(text):
-                        _fire_first()
-                        self._fire_reasoning_delta(text)
+                        def _on_reasoning(text):
+                            _fire_first()
+                            self._fire_reasoning_delta(text)
 
-                    result["response"] = stream_converse_with_callbacks(
-                        raw_response,
-                        on_text_delta=_on_text if self._has_stream_consumers() else None,
-                        on_tool_start=_on_tool,
-                        on_reasoning_delta=_on_reasoning if self.reasoning_callback or self.stream_delta_callback else None,
-                        on_interrupt_check=lambda: self._interrupt_requested,
-                    )
+                        result["response"] = stream_converse_with_callbacks(
+                            raw_response,
+                            on_text_delta=_on_text if self._has_stream_consumers() else None,
+                            on_tool_start=_on_tool,
+                            on_reasoning_delta=_on_reasoning if self.reasoning_callback or self.stream_delta_callback else None,
+                            on_interrupt_check=lambda: self._interrupt_requested,
+                        )
                 except Exception as e:
                     result["error"] = e
 
@@ -6786,212 +6946,217 @@ class AIAgent:
             # attempt's start, not a previous attempt's last chunk.
             last_chunk_time["t"] = time.time()
             self._touch_activity("waiting for provider response (streaming)")
-            stream = request_client_holder["client"].chat.completions.create(**stream_kwargs)
+            with provider_limiter.gate(
+                self._provider_limiter_provider_name(),
+                self._provider_limiter_key(),
+                self._estimate_provider_request_tokens(stream_kwargs),
+            ):
+                stream = request_client_holder["client"].chat.completions.create(**stream_kwargs)
 
-            # Capture rate limit headers from the initial HTTP response.
-            # The OpenAI SDK Stream object exposes the underlying httpx
-            # response via .response before any chunks are consumed.
-            self._capture_rate_limits(getattr(stream, "response", None))
+                # Capture rate limit headers from the initial HTTP response.
+                # The OpenAI SDK Stream object exposes the underlying httpx
+                # response via .response before any chunks are consumed.
+                self._capture_rate_limits(getattr(stream, "response", None))
 
-            content_parts: list = []
-            tool_calls_acc: dict = {}
-            tool_gen_notified: set = set()
-            # Ollama-compatible endpoints reuse index 0 for every tool call
-            # in a parallel batch, distinguishing them only by id.  Track
-            # the last seen id per raw index so we can detect a new tool
-            # call starting at the same index and redirect it to a fresh slot.
-            _last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
-            _active_slot_by_idx: dict = {}  # raw_index -> current slot in tool_calls_acc
-            finish_reason = None
-            model_name = None
-            role = "assistant"
-            reasoning_parts: list = []
-            usage_obj = None
-            for chunk in stream:
-                last_chunk_time["t"] = time.time()
-                self._touch_activity("receiving stream response")
+                content_parts: list = []
+                tool_calls_acc: dict = {}
+                tool_gen_notified: set = set()
+                # Ollama-compatible endpoints reuse index 0 for every tool call
+                # in a parallel batch, distinguishing them only by id.  Track
+                # the last seen id per raw index so we can detect a new tool
+                # call starting at the same index and redirect it to a fresh slot.
+                _last_id_at_idx: dict = {}      # raw_index -> last seen non-empty id
+                _active_slot_by_idx: dict = {}  # raw_index -> current slot in tool_calls_acc
+                finish_reason = None
+                model_name = None
+                role = "assistant"
+                reasoning_parts: list = []
+                usage_obj = None
+                for chunk in stream:
+                    last_chunk_time["t"] = time.time()
+                    self._touch_activity("receiving stream response")
 
-                if self._interrupt_requested:
-                    break
+                    if self._interrupt_requested:
+                        break
 
-                if not chunk.choices:
+                    if not chunk.choices:
+                        if hasattr(chunk, "model") and chunk.model:
+                            model_name = chunk.model
+                        # Usage comes in the final chunk with empty choices
+                        if hasattr(chunk, "usage") and chunk.usage:
+                            usage_obj = chunk.usage
+                        continue
+
+                    delta = chunk.choices[0].delta
                     if hasattr(chunk, "model") and chunk.model:
                         model_name = chunk.model
-                    # Usage comes in the final chunk with empty choices
+
+                    # Accumulate reasoning content
+                    reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    if reasoning_text:
+                        reasoning_parts.append(reasoning_text)
+                        _fire_first_delta()
+                        self._fire_reasoning_delta(reasoning_text)
+
+                    # Accumulate text content — fire callback only when no tool calls
+                    if delta and delta.content:
+                        content_parts.append(delta.content)
+                        if not tool_calls_acc:
+                            _fire_first_delta()
+                            self._fire_stream_delta(delta.content)
+                            deltas_were_sent["yes"] = True
+                        else:
+                            # Tool calls suppress regular content streaming (avoids
+                            # displaying chatty "I'll use the tool..." text alongside
+                            # tool calls).  But reasoning tags embedded in suppressed
+                            # content should still reach the display — otherwise the
+                            # reasoning box only appears as a post-response fallback,
+                            # rendering it confusingly after the already-streamed
+                            # response.  Route suppressed content through the stream
+                            # delta callback so its tag extraction can fire the
+                            # reasoning display.  Non-reasoning text is harmlessly
+                            # suppressed by the CLI's _stream_delta when the stream
+                            # box is already closed (tool boundary flush).
+                            if self.stream_delta_callback:
+                                try:
+                                    self.stream_delta_callback(delta.content)
+                                    self._record_streamed_assistant_text(delta.content)
+                                except Exception:
+                                    pass
+
+                    # Accumulate tool call deltas — notify display on first name
+                    if delta and delta.tool_calls:
+                        for tc_delta in delta.tool_calls:
+                            raw_idx = tc_delta.index if tc_delta.index is not None else 0
+                            delta_id = tc_delta.id or ""
+
+                            # Ollama fix: detect a new tool call reusing the same
+                            # raw index (different id) and redirect to a fresh slot.
+                            if raw_idx not in _active_slot_by_idx:
+                                _active_slot_by_idx[raw_idx] = raw_idx
+                            if (
+                                delta_id
+                                and raw_idx in _last_id_at_idx
+                                and delta_id != _last_id_at_idx[raw_idx]
+                            ):
+                                new_slot = max(tool_calls_acc, default=-1) + 1
+                                _active_slot_by_idx[raw_idx] = new_slot
+                            if delta_id:
+                                _last_id_at_idx[raw_idx] = delta_id
+                            idx = _active_slot_by_idx[raw_idx]
+
+                            if idx not in tool_calls_acc:
+                                tool_calls_acc[idx] = {
+                                    "id": tc_delta.id or "",
+                                    "type": "function",
+                                    "function": {"name": "", "arguments": ""},
+                                    "extra_content": None,
+                                }
+                            entry = tool_calls_acc[idx]
+                            if tc_delta.id:
+                                entry["id"] = tc_delta.id
+                            if tc_delta.function:
+                                if tc_delta.function.name:
+                                    # Use assignment, not +=.  Function names are
+                                    # atomic identifiers delivered complete in the
+                                    # first chunk (OpenAI spec).  Some providers
+                                    # (MiniMax M2.7 via NVIDIA NIM) resend the full
+                                    # name in every chunk; concatenation would
+                                    # produce "read_fileread_file".  Assignment
+                                    # (matching the OpenAI Node SDK / LiteLLM /
+                                    # Vercel AI patterns) is immune to this.
+                                    entry["function"]["name"] = tc_delta.function.name
+                                if tc_delta.function.arguments:
+                                    entry["function"]["arguments"] += tc_delta.function.arguments
+                            extra = getattr(tc_delta, "extra_content", None)
+                            if extra is None and hasattr(tc_delta, "model_extra"):
+                                extra = (tc_delta.model_extra or {}).get("extra_content")
+                            if extra is not None:
+                                if hasattr(extra, "model_dump"):
+                                    extra = extra.model_dump()
+                                entry["extra_content"] = extra
+                            # Fire once per tool when the full name is available
+                            name = entry["function"]["name"]
+                            if name and idx not in tool_gen_notified:
+                                tool_gen_notified.add(idx)
+                                _fire_first_delta()
+                                self._fire_tool_gen_started(name)
+                                # Record the partial tool-call name so the outer
+                                # stub-builder can surface a user-visible warning
+                                # if streaming dies before this tool's arguments
+                                # are fully delivered.  Without this, a stall
+                                # during tool-call JSON generation lets the stub
+                                # at line ~6107 return `tool_calls=None`, silently
+                                # discarding the attempted action.
+                                result["partial_tool_names"].append(name)
+
+                    if chunk.choices[0].finish_reason:
+                        finish_reason = chunk.choices[0].finish_reason
+
+                    # Usage in the final chunk
                     if hasattr(chunk, "usage") and chunk.usage:
                         usage_obj = chunk.usage
-                    continue
 
-                delta = chunk.choices[0].delta
-                if hasattr(chunk, "model") and chunk.model:
-                    model_name = chunk.model
-
-                # Accumulate reasoning content
-                reasoning_text = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
-                if reasoning_text:
-                    reasoning_parts.append(reasoning_text)
-                    _fire_first_delta()
-                    self._fire_reasoning_delta(reasoning_text)
-
-                # Accumulate text content — fire callback only when no tool calls
-                if delta and delta.content:
-                    content_parts.append(delta.content)
-                    if not tool_calls_acc:
-                        _fire_first_delta()
-                        self._fire_stream_delta(delta.content)
-                        deltas_were_sent["yes"] = True
-                    else:
-                        # Tool calls suppress regular content streaming (avoids
-                        # displaying chatty "I'll use the tool..." text alongside
-                        # tool calls).  But reasoning tags embedded in suppressed
-                        # content should still reach the display — otherwise the
-                        # reasoning box only appears as a post-response fallback,
-                        # rendering it confusingly after the already-streamed
-                        # response.  Route suppressed content through the stream
-                        # delta callback so its tag extraction can fire the
-                        # reasoning display.  Non-reasoning text is harmlessly
-                        # suppressed by the CLI's _stream_delta when the stream
-                        # box is already closed (tool boundary flush).
-                        if self.stream_delta_callback:
+                # Build mock response matching non-streaming shape
+                full_content = "".join(content_parts) or None
+                mock_tool_calls = None
+                has_truncated_tool_args = False
+                if tool_calls_acc:
+                    mock_tool_calls = []
+                    for idx in sorted(tool_calls_acc):
+                        tc = tool_calls_acc[idx]
+                        arguments = tc["function"]["arguments"]
+                        tool_name = tc["function"]["name"] or "?"
+                        if arguments and arguments.strip():
                             try:
-                                self.stream_delta_callback(delta.content)
-                                self._record_streamed_assistant_text(delta.content)
-                            except Exception:
-                                pass
+                                json.loads(arguments)
+                            except json.JSONDecodeError:
+                                # Attempt repair before flagging as truncated.
+                                # Models like GLM-5.1 via Ollama produce trailing
+                                # commas, unclosed brackets, Python None, etc.
+                                # Without repair, these hit the truncation handler
+                                # and kill the session.  _repair_tool_call_arguments
+                                # returns "{}" for unrepairable args, which is far
+                                # better than a crashed session.
+                                repaired = _repair_tool_call_arguments(arguments, tool_name)
+                                if repaired != "{}":
+                                    # Successfully repaired — use the fixed args
+                                    arguments = repaired
+                                else:
+                                    # Unrepairable — flag for truncation handling
+                                    has_truncated_tool_args = True
+                        mock_tool_calls.append(SimpleNamespace(
+                            id=tc["id"],
+                            type=tc["type"],
+                            extra_content=tc.get("extra_content"),
+                            function=SimpleNamespace(
+                                name=tc["function"]["name"],
+                                arguments=arguments,
+                            ),
+                        ))
 
-                # Accumulate tool call deltas — notify display on first name
-                if delta and delta.tool_calls:
-                    for tc_delta in delta.tool_calls:
-                        raw_idx = tc_delta.index if tc_delta.index is not None else 0
-                        delta_id = tc_delta.id or ""
+                effective_finish_reason = finish_reason or "stop"
+                if has_truncated_tool_args:
+                    effective_finish_reason = "length"
 
-                        # Ollama fix: detect a new tool call reusing the same
-                        # raw index (different id) and redirect to a fresh slot.
-                        if raw_idx not in _active_slot_by_idx:
-                            _active_slot_by_idx[raw_idx] = raw_idx
-                        if (
-                            delta_id
-                            and raw_idx in _last_id_at_idx
-                            and delta_id != _last_id_at_idx[raw_idx]
-                        ):
-                            new_slot = max(tool_calls_acc, default=-1) + 1
-                            _active_slot_by_idx[raw_idx] = new_slot
-                        if delta_id:
-                            _last_id_at_idx[raw_idx] = delta_id
-                        idx = _active_slot_by_idx[raw_idx]
-
-                        if idx not in tool_calls_acc:
-                            tool_calls_acc[idx] = {
-                                "id": tc_delta.id or "",
-                                "type": "function",
-                                "function": {"name": "", "arguments": ""},
-                                "extra_content": None,
-                            }
-                        entry = tool_calls_acc[idx]
-                        if tc_delta.id:
-                            entry["id"] = tc_delta.id
-                        if tc_delta.function:
-                            if tc_delta.function.name:
-                                # Use assignment, not +=.  Function names are
-                                # atomic identifiers delivered complete in the
-                                # first chunk (OpenAI spec).  Some providers
-                                # (MiniMax M2.7 via NVIDIA NIM) resend the full
-                                # name in every chunk; concatenation would
-                                # produce "read_fileread_file".  Assignment
-                                # (matching the OpenAI Node SDK / LiteLLM /
-                                # Vercel AI patterns) is immune to this.
-                                entry["function"]["name"] = tc_delta.function.name
-                            if tc_delta.function.arguments:
-                                entry["function"]["arguments"] += tc_delta.function.arguments
-                        extra = getattr(tc_delta, "extra_content", None)
-                        if extra is None and hasattr(tc_delta, "model_extra"):
-                            extra = (tc_delta.model_extra or {}).get("extra_content")
-                        if extra is not None:
-                            if hasattr(extra, "model_dump"):
-                                extra = extra.model_dump()
-                            entry["extra_content"] = extra
-                        # Fire once per tool when the full name is available
-                        name = entry["function"]["name"]
-                        if name and idx not in tool_gen_notified:
-                            tool_gen_notified.add(idx)
-                            _fire_first_delta()
-                            self._fire_tool_gen_started(name)
-                            # Record the partial tool-call name so the outer
-                            # stub-builder can surface a user-visible warning
-                            # if streaming dies before this tool's arguments
-                            # are fully delivered.  Without this, a stall
-                            # during tool-call JSON generation lets the stub
-                            # at line ~6107 return `tool_calls=None`, silently
-                            # discarding the attempted action.
-                            result["partial_tool_names"].append(name)
-
-                if chunk.choices[0].finish_reason:
-                    finish_reason = chunk.choices[0].finish_reason
-
-                # Usage in the final chunk
-                if hasattr(chunk, "usage") and chunk.usage:
-                    usage_obj = chunk.usage
-
-            # Build mock response matching non-streaming shape
-            full_content = "".join(content_parts) or None
-            mock_tool_calls = None
-            has_truncated_tool_args = False
-            if tool_calls_acc:
-                mock_tool_calls = []
-                for idx in sorted(tool_calls_acc):
-                    tc = tool_calls_acc[idx]
-                    arguments = tc["function"]["arguments"]
-                    tool_name = tc["function"]["name"] or "?"
-                    if arguments and arguments.strip():
-                        try:
-                            json.loads(arguments)
-                        except json.JSONDecodeError:
-                            # Attempt repair before flagging as truncated.
-                            # Models like GLM-5.1 via Ollama produce trailing
-                            # commas, unclosed brackets, Python None, etc.
-                            # Without repair, these hit the truncation handler
-                            # and kill the session.  _repair_tool_call_arguments
-                            # returns "{}" for unrepairable args, which is far
-                            # better than a crashed session.
-                            repaired = _repair_tool_call_arguments(arguments, tool_name)
-                            if repaired != "{}":
-                                # Successfully repaired — use the fixed args
-                                arguments = repaired
-                            else:
-                                # Unrepairable — flag for truncation handling
-                                has_truncated_tool_args = True
-                    mock_tool_calls.append(SimpleNamespace(
-                        id=tc["id"],
-                        type=tc["type"],
-                        extra_content=tc.get("extra_content"),
-                        function=SimpleNamespace(
-                            name=tc["function"]["name"],
-                            arguments=arguments,
-                        ),
-                    ))
-
-            effective_finish_reason = finish_reason or "stop"
-            if has_truncated_tool_args:
-                effective_finish_reason = "length"
-
-            full_reasoning = "".join(reasoning_parts) or None
-            mock_message = SimpleNamespace(
-                role=role,
-                content=full_content,
-                tool_calls=mock_tool_calls,
-                reasoning_content=full_reasoning,
-            )
-            mock_choice = SimpleNamespace(
-                index=0,
-                message=mock_message,
-                finish_reason=effective_finish_reason,
-            )
-            return SimpleNamespace(
-                id="stream-" + str(uuid.uuid4()),
-                model=model_name,
-                choices=[mock_choice],
-                usage=usage_obj,
-            )
+                full_reasoning = "".join(reasoning_parts) or None
+                mock_message = SimpleNamespace(
+                    role=role,
+                    content=full_content,
+                    tool_calls=mock_tool_calls,
+                    reasoning_content=full_reasoning,
+                )
+                mock_choice = SimpleNamespace(
+                    index=0,
+                    message=mock_message,
+                    finish_reason=effective_finish_reason,
+                )
+                return SimpleNamespace(
+                    id="stream-" + str(uuid.uuid4()),
+                    model=model_name,
+                    choices=[mock_choice],
+                    usage=usage_obj,
+                )
 
         def _call_anthropic():
             """Stream an Anthropic Messages API response.
@@ -7006,49 +7171,54 @@ class AIAgent:
             # Reset stale-stream timer for this attempt
             last_chunk_time["t"] = time.time()
             # Use the Anthropic SDK's streaming context manager
-            with self._anthropic_client.messages.stream(**api_kwargs) as stream:
-                for event in stream:
-                    # Update stale-stream timer on every event so the
-                    # outer poll loop knows data is flowing.  Without
-                    # this, the detector kills healthy long-running
-                    # Opus streams after 180 s even when events are
-                    # actively arriving (the chat_completions path
-                    # already does this at the top of its chunk loop).
-                    last_chunk_time["t"] = time.time()
-                    self._touch_activity("receiving stream response")
+            with provider_limiter.gate(
+                self._provider_limiter_provider_name(),
+                self._provider_limiter_key(),
+                self._estimate_provider_request_tokens(api_kwargs),
+            ):
+                with self._anthropic_client.messages.stream(**api_kwargs) as stream:
+                    for event in stream:
+                        # Update stale-stream timer on every event so the
+                        # outer poll loop knows data is flowing.  Without
+                        # this, the detector kills healthy long-running
+                        # Opus streams after 180 s even when events are
+                        # actively arriving (the chat_completions path
+                        # already does this at the top of its chunk loop).
+                        last_chunk_time["t"] = time.time()
+                        self._touch_activity("receiving stream response")
 
-                    if self._interrupt_requested:
-                        break
+                        if self._interrupt_requested:
+                            break
 
-                    event_type = getattr(event, "type", None)
+                        event_type = getattr(event, "type", None)
 
-                    if event_type == "content_block_start":
-                        block = getattr(event, "content_block", None)
-                        if block and getattr(block, "type", None) == "tool_use":
-                            has_tool_use = True
-                            tool_name = getattr(block, "name", None)
-                            if tool_name:
-                                _fire_first_delta()
-                                self._fire_tool_gen_started(tool_name)
-
-                    elif event_type == "content_block_delta":
-                        delta = getattr(event, "delta", None)
-                        if delta:
-                            delta_type = getattr(delta, "type", None)
-                            if delta_type == "text_delta":
-                                text = getattr(delta, "text", "")
-                                if text and not has_tool_use:
+                        if event_type == "content_block_start":
+                            block = getattr(event, "content_block", None)
+                            if block and getattr(block, "type", None) == "tool_use":
+                                has_tool_use = True
+                                tool_name = getattr(block, "name", None)
+                                if tool_name:
                                     _fire_first_delta()
-                                    self._fire_stream_delta(text)
-                                    deltas_were_sent["yes"] = True
-                            elif delta_type == "thinking_delta":
-                                thinking_text = getattr(delta, "thinking", "")
-                                if thinking_text:
-                                    _fire_first_delta()
-                                    self._fire_reasoning_delta(thinking_text)
+                                    self._fire_tool_gen_started(tool_name)
 
-                # Return the native Anthropic Message for downstream processing
-                return stream.get_final_message()
+                        elif event_type == "content_block_delta":
+                            delta = getattr(event, "delta", None)
+                            if delta:
+                                delta_type = getattr(delta, "type", None)
+                                if delta_type == "text_delta":
+                                    text = getattr(delta, "text", "")
+                                    if text and not has_tool_use:
+                                        _fire_first_delta()
+                                        self._fire_stream_delta(text)
+                                        deltas_were_sent["yes"] = True
+                                elif delta_type == "thinking_delta":
+                                    thinking_text = getattr(delta, "thinking", "")
+                                    if thinking_text:
+                                        _fire_first_delta()
+                                        self._fire_reasoning_delta(thinking_text)
+
+                    # Return the native Anthropic Message for downstream processing
+                    return stream.get_final_message()
 
         def _call():
             import httpx as _httpx

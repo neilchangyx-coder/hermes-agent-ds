@@ -178,6 +178,46 @@ def test_gateway_ds_recap_command_routes_without_forcing_new_session():
     assert "Do not call `ds_context_build`" in decision.user_message
 
 
+def test_gateway_ds_followup_routes_without_forcing_new_session():
+    source = _Source(
+        platform=_Platform("feishu"),
+        chat_id="oc_room_1",
+        user_id="ou_demo",
+    )
+
+    decision = resolve_gateway_ds_routing(
+        question="last week",
+        source=source,
+        user_config={},
+        force_followup=True,
+    )
+
+    assert decision.active
+    assert decision.mode == "followup"
+    assert decision.force_new_session is False
+    assert "direct follow-up to your previous DS clarification question" in decision.user_message
+
+
+def test_gateway_ds_followup_wins_over_command_mode():
+    source = _Source(
+        platform=_Platform("feishu"),
+        chat_id="oc_room_1",
+        user_id="ou_demo",
+    )
+
+    decision = resolve_gateway_ds_routing(
+        question="last week",
+        source=source,
+        user_config={},
+        force_command=True,
+        force_followup=True,
+    )
+
+    assert decision.active
+    assert decision.mode == "followup"
+    assert decision.force_new_session is False
+
+
 def test_gateway_ds_routing_loads_ds_only_runtime_override():
     source = _Source(
         platform=_Platform("feishu"),
@@ -307,7 +347,9 @@ def test_append_ds_workflow_log_formats_latest_trace_steps():
     response = append_ds_workflow_log("Direct Answer\nReturning users fell the most.", messages)
 
     assert "Workflow log:" in response
-    assert "01. Context Build [COMPLETED]" in response
+    assert "Section 1: Scope & Access" in response
+    assert "01. Context Build [COMPLETED] - Minted a context token." in response
+    assert "Section 2: Evidence Collection" in response
     assert "02. Warehouse Query [REFUSED] - Missing context token for warehouse access." in response
 
 
@@ -337,3 +379,105 @@ def test_format_ds_workflow_step_line_from_tool_payload():
         format_ds_workflow_step_line(payload)
         == "03. Warehouse Query [REFUSED] - Missing context token for warehouse access."
     )
+
+
+def test_format_ds_workflow_step_line_for_skipped_memory_write():
+    payload = json.dumps(
+        {
+            "ok": True,
+            "data": {
+                "trace": {
+                    "workflow_steps": [
+                        {
+                            "step_no": 5,
+                            "step_name": "Memory Write [skipped]",
+                            "status": "completed",
+                            "detail": "Long-term memory persistence is opt-in. Redacted trace finalized.",
+                        }
+                    ]
+                }
+            },
+        }
+    )
+
+    assert (
+        format_ds_workflow_step_line(payload)
+        == "05. Memory Write [skipped] - Long-term memory persistence is opt-in. Redacted trace finalized."
+    )
+
+
+def test_append_ds_workflow_log_includes_run_context_and_memory_layers():
+    messages = [
+        {
+            "role": "assistant",
+            "tool_calls": [
+                {
+                    "id": "call_ds_trace_2",
+                    "type": "function",
+                    "function": {
+                        "name": "ds_trace_get",
+                        "arguments": "{}",
+                    },
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_ds_trace_2",
+            "content": json.dumps(
+                {
+                    "ok": True,
+                    "data": {
+                        "trace": {
+                            "ds_run_id": "dsrun_demo123",
+                            "session_id": "ds_sess_demo1",
+                            "turn_id": "turn_demo1",
+                            "caller_user_id": "ou_demo",
+                            "question": "Why did GMV drop?",
+                            "workflow_steps": [
+                                {
+                                    "step_no": 1,
+                                    "step_name": "Context Build",
+                                    "status": "completed",
+                                    "detail": "Reconstructed business intent.",
+                                },
+                                {
+                                    "step_no": 2,
+                                    "step_name": "Memory Write [skipped]",
+                                    "status": "completed",
+                                    "detail": "Layer 2 Built-in Long-term Memory skipped (opt-in). Layer 3 Session History keeps the redacted trace.",
+                                },
+                            ],
+                        },
+                        "memory_layers": {
+                            "layer1_current_working_memory": {
+                                "label": "Current Working Memory",
+                                "status": "active",
+                                "detail": "Active DS scratchpad: ds_run_id=dsrun_demo123, session_id=ds_sess_demo1, turn_id=turn_demo1, caller=ou_demo.",
+                            },
+                            "layer3_session_history": {
+                                "label": "Session History",
+                                "status": "finalized",
+                                "detail": "Redacted trace finalized for session_id=ds_sess_demo1, turn_id=turn_demo1.",
+                            },
+                            "layer2_builtin_long_term_memory": {
+                                "label": "Built-in Long-term Memory",
+                                "status": "skipped",
+                                "detail": "Layer 2 Built-in Long-term Memory skipped (opt-in). Layer 3 Session History keeps the redacted trace.",
+                            },
+                        },
+                    },
+                }
+            ),
+        },
+    ]
+
+    response = append_ds_workflow_log("Direct Answer\nReturning users fell the most.", messages)
+
+    assert "Run context:" in response
+    assert "ds_run_id=dsrun_demo123" in response
+    assert "Memory routing:" in response
+    assert "- Current Working Memory [ACTIVE]:" in response
+    assert "- Session History [FINALIZED]:" in response
+    assert "- Built-in Long-term Memory [SKIPPED]:" in response
+    assert "Section 5: Memory Layers" in response

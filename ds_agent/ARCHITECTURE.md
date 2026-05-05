@@ -370,8 +370,10 @@ lists, and dictionaries.
 After redaction:
 
 - standalone mode calls `DSMemoryFactory.sync_turn()`
-- Hermes tool mode calls `ds_trace_get`, which persists a compact summary into
-  Hermes built-in memory through `DSRuntimeStore.persist_to_hermes_memory()`
+- Hermes tool mode calls `ds_trace_get`, which finalizes the redacted trace by
+  default and only persists a compact summary into Hermes built-in memory
+  through `DSRuntimeStore.persist_to_hermes_memory()` when long-term memory
+  persistence is explicitly requested
 
 Why this exists:
 

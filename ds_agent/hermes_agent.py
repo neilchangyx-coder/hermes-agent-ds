@@ -45,7 +45,12 @@ def _is_recap_like_question(question: str) -> bool:
     return any(pattern.search(normalized) for pattern in _RECAP_QUERY_PATTERNS)
 
 
-def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@example.com") -> str:
+def build_hermes_user_message(
+    question: str,
+    caller_user_id: str = "demo.ds@example.com",
+    *,
+    followup: bool = False,
+) -> str:
     skill = load_local_skill()
     if _is_recap_like_question(question):
         invocation_guidance = (
@@ -57,12 +62,28 @@ def build_hermes_user_message(question: str, caller_user_id: str = "demo.ds@exam
             "Do not call `ds_context_build` unless the user is also asking for "
             "fresh analysis."
         )
+    elif followup:
+        invocation_guidance = (
+            "This user message is a direct follow-up to your previous DS "
+            "clarification question. Use the existing DS session history to "
+            "resolve missing scope from the prior turn instead of treating "
+            "short replies like 'last week' as unrelated fresh questions. "
+            "Once the scope is complete, continue with the normal DS "
+            "coordinator pattern: `ds_context_build`, child analysis if a "
+            "context token is minted, then `ds_trace_get` to finalize the "
+            "redacted trace. Leave persist_to_hermes_memory=false by default."
+        )
     else:
         invocation_guidance = (
             "Run this through the Hermes coordinator pattern described above. "
             "Use `ds_context_build` first, then `delegate_task` for child analysts, "
-            "then synthesize and call `ds_trace_get` with persist_to_hermes_memory=true "
-            "so durable DS context lands in Hermes global memory. Do not use "
+            "then synthesize and call `ds_trace_get` to finalize the redacted trace. "
+            "If `ds_context_build` returns no `context_token` because `time_window` "
+            "is unresolved, ask a short clarifying question instead of guessing or "
+            "using `ds_side_channel_lookup` to choose a period. "
+            "Leave persist_to_hermes_memory=false by default and only set it true "
+            "if the user explicitly asks to remember/save the finding or an approved "
+            "memory-review flow authorizes it. Do not use "
             "`session_search` as a substitute for fresh DS analysis unless the "
             "user is explicitly asking about prior DS work."
         )
@@ -134,6 +155,76 @@ def extract_ds_workflow_step_from_payload(raw: Any) -> dict[str, Any]:
     return steps[-1] if steps else {}
 
 
+def extract_ds_trace_context_from_payload(raw: Any) -> dict[str, str]:
+    """Recover compact run context from a DS tool payload when available."""
+
+    payload = _parse_tool_json_payload(raw)
+    data = payload.get("data") or {}
+    if not isinstance(data, Mapping):
+        return {}
+
+    trace = data.get("trace") or {}
+    if isinstance(trace, Mapping):
+        return {
+            "ds_run_id": str(trace.get("ds_run_id") or data.get("ds_run_id") or "").strip(),
+            "session_id": str(trace.get("session_id") or data.get("session_id") or "").strip(),
+            "turn_id": str(trace.get("turn_id") or data.get("turn_id") or "").strip(),
+            "caller_user_id": str(trace.get("caller_user_id") or data.get("caller_user_id") or "").strip(),
+            "question": str(trace.get("question") or "").strip(),
+        }
+
+    return {
+        "ds_run_id": str(data.get("ds_run_id") or "").strip(),
+        "session_id": str(data.get("session_id") or "").strip(),
+        "turn_id": str(data.get("turn_id") or "").strip(),
+        "caller_user_id": str(data.get("caller_user_id") or "").strip(),
+        "question": "",
+    }
+
+
+def extract_ds_memory_layers_from_payload(raw: Any) -> dict[str, dict[str, str]]:
+    """Recover memory-layer routing details from ds_trace_get payloads."""
+
+    payload = _parse_tool_json_payload(raw)
+    data = payload.get("data") or {}
+    if not isinstance(data, Mapping):
+        return {}
+    layers = data.get("memory_layers") or {}
+    if not isinstance(layers, Mapping):
+        return {}
+
+    normalized: dict[str, dict[str, str]] = {}
+    for layer_key, raw_layer in layers.items():
+        if not isinstance(raw_layer, Mapping):
+            continue
+        normalized[str(layer_key)] = {
+            "label": str(raw_layer.get("label") or "").strip(),
+            "status": str(raw_layer.get("status") or "").strip(),
+            "detail": str(raw_layer.get("detail") or "").strip(),
+        }
+    return normalized
+
+
+def get_ds_workflow_section(step: Mapping[str, Any] | None) -> tuple[str, str]:
+    """Map DS workflow steps into demo-friendly sections."""
+
+    if not isinstance(step, Mapping):
+        return ("misc", "Section 0: Misc")
+
+    name = str(step.get("step_name") or "").strip().lower()
+    if any(token in name for token in ("context build", "catalog resolve", "sql plan validation")):
+        return ("scope", "Section 1: Scope & Access")
+    if any(token in name for token in ("warehouse query", "side channel lookup")):
+        return ("evidence", "Section 2: Evidence Collection")
+    if "finding recorded" in name:
+        return ("findings", "Section 3: Findings")
+    if "trace finalization" in name:
+        return ("finalization", "Section 4: Final Synthesis")
+    if "memory write" in name:
+        return ("memory", "Section 5: Memory Layers")
+    return ("misc", "Section 0: Misc")
+
+
 def format_ds_workflow_step_line(raw_or_step: Any, *, detail_limit: int = 120) -> str:
     """Format one DS workflow step for terminal/demo output."""
 
@@ -147,7 +238,11 @@ def format_ds_workflow_step_line(raw_or_step: Any, *, detail_limit: int = 120) -
         return ""
 
     status = str(step.get("status") or "completed").upper()
-    line = f"{int(step.get('step_no', 0)):02d}. {step.get('step_name')} [{status}]"
+    step_name = str(step.get("step_name") or "").strip() or "Unnamed Step"
+    if step_name.startswith("Memory Write [") and step_name.endswith("]"):
+        line = f"{int(step.get('step_no', 0)):02d}. {step_name}"
+    else:
+        line = f"{int(step.get('step_no', 0)):02d}. {step_name} [{status}]"
     detail = str(step.get("detail") or "").strip()
     if detail:
         limit = detail_limit if status in {"PARTIAL", "REFUSED", "FAILED"} else 90
@@ -207,6 +302,101 @@ def extract_ds_workflow_steps(messages: list[dict[str, Any]] | None) -> list[dic
     return latest_steps
 
 
+def extract_latest_ds_trace_payload(messages: list[dict[str, Any]] | None) -> dict[str, Any]:
+    """Recover the latest ds_trace_get tool payload from a transcript."""
+
+    if not isinstance(messages, list):
+        return {}
+
+    tool_name_by_call_id: dict[str, str] = {}
+    latest_payload: dict[str, Any] = {}
+
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "").strip().lower()
+        if role == "assistant":
+            tool_calls = message.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                continue
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, Mapping):
+                    continue
+                tool_call_id = str(tool_call.get("id") or "").strip()
+                function = tool_call.get("function") or {}
+                if not tool_call_id or not isinstance(function, Mapping):
+                    continue
+                tool_name = str(function.get("name") or "").strip()
+                if tool_name:
+                    tool_name_by_call_id[tool_call_id] = tool_name
+            continue
+
+        if role not in {"tool", "function"}:
+            continue
+
+        tool_call_id = str(message.get("tool_call_id") or "").strip()
+        if not tool_call_id or tool_name_by_call_id.get(tool_call_id) != "ds_trace_get":
+            continue
+
+        payload = _parse_tool_json_payload(message.get("content"))
+        if payload:
+            latest_payload = payload
+
+    return latest_payload
+
+
+def extract_ds_clarification_request(messages: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Recover a pending DS clarification request from tool output when present."""
+
+    if not isinstance(messages, list):
+        return {}
+
+    tool_name_by_call_id: dict[str, str] = {}
+
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        role = str(message.get("role") or "").strip().lower()
+        if role == "assistant":
+            tool_calls = message.get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                continue
+            for tool_call in tool_calls:
+                if not isinstance(tool_call, Mapping):
+                    continue
+                tool_call_id = str(tool_call.get("id") or "").strip()
+                function = tool_call.get("function") or {}
+                if not tool_call_id or not isinstance(function, Mapping):
+                    continue
+                tool_name = str(function.get("name") or "").strip()
+                if tool_name:
+                    tool_name_by_call_id[tool_call_id] = tool_name
+            continue
+
+        if role not in {"tool", "function"}:
+            continue
+
+        tool_call_id = str(message.get("tool_call_id") or "").strip()
+        if not tool_call_id or tool_name_by_call_id.get(tool_call_id) != "ds_context_build":
+            continue
+
+        payload = _parse_tool_json_payload(message.get("content"))
+        if payload.get("refusal_reason") != "missing_context_token":
+            continue
+        data = payload.get("data") or {}
+        if not isinstance(data, Mapping):
+            continue
+        clarify_question = str(data.get("clarify_question") or "").strip()
+        if not clarify_question:
+            continue
+        return {
+            "clarify_question": clarify_question,
+            "refusal_reason": "missing_context_token",
+        }
+
+    return {}
+
+
 def format_ds_workflow_log(messages: list[dict[str, Any]] | None, *, max_steps: int = 12) -> str:
     """Format a compact, numbered workflow summary for DS gateway replies."""
 
@@ -215,11 +405,57 @@ def format_ds_workflow_log(messages: list[dict[str, Any]] | None, *, max_steps: 
         return ""
 
     lines = ["Workflow log:"]
+    latest_payload = extract_latest_ds_trace_payload(messages)
+    trace_context = extract_ds_trace_context_from_payload(json.dumps(latest_payload)) if latest_payload else {}
+    if trace_context:
+        context_bits = []
+        if trace_context.get("ds_run_id"):
+            context_bits.append(f"ds_run_id={trace_context['ds_run_id']}")
+        if trace_context.get("session_id"):
+            context_bits.append(f"session_id={trace_context['session_id']}")
+        if trace_context.get("turn_id"):
+            context_bits.append(f"turn_id={trace_context['turn_id']}")
+        if trace_context.get("caller_user_id"):
+            context_bits.append(f"caller={trace_context['caller_user_id']}")
+        if context_bits:
+            lines.append("Run context:")
+            lines.append("- " + "  ".join(context_bits))
+
+    layers = extract_ds_memory_layers_from_payload(json.dumps(latest_payload)) if latest_payload else {}
+    if layers:
+        lines.append("Memory routing:")
+        for layer_key in (
+            "layer1_current_working_memory",
+            "layer3_session_history",
+            "layer2_builtin_long_term_memory",
+        ):
+            layer = layers.get(layer_key)
+            if not layer:
+                continue
+            label = layer.get("label") or layer_key
+            status = str(layer.get("status") or "").upper()
+            detail = str(layer.get("detail") or "").strip()
+            line = f"- {label} [{status}]"
+            if detail:
+                if len(detail) > 120:
+                    detail = detail[:117].rstrip() + "..."
+                line += f": {detail}"
+            lines.append(line)
+
+    current_section_key = ""
     for step in steps[: max(1, max_steps)]:
+        section_key, section_title = get_ds_workflow_section(step)
+        if section_key != current_section_key:
+            current_section_key = section_key
+            lines.append(section_title)
         status = str(step.get("status") or "completed").upper()
-        line = f"{int(step.get('step_no', 0)):02d}. {step.get('step_name')} [{status}]"
+        step_name = str(step.get("step_name") or "").strip()
+        if step_name.startswith("Memory Write [") and step_name.endswith("]"):
+            line = f"{int(step.get('step_no', 0)):02d}. {step_name}"
+        else:
+            line = f"{int(step.get('step_no', 0)):02d}. {step_name} [{status}]"
         detail = str(step.get("detail") or "").strip()
-        if detail and status in {"PARTIAL", "REFUSED", "FAILED"}:
+        if detail:
             if len(detail) > 120:
                 detail = detail[:117].rstrip() + "..."
             line += f" - {detail}"
@@ -276,6 +512,7 @@ def resolve_gateway_ds_session_policy(
     source: Any,
     user_config: Mapping[str, Any] | None = None,
     force_command: bool = False,
+    force_followup: bool = False,
     question: str = "",
 ) -> GatewayDSSessionPolicy:
     """Resolve DS session-lane behavior for gateway traffic.
@@ -288,7 +525,9 @@ def resolve_gateway_ds_session_policy(
     """
 
     mode = ""
-    if force_command:
+    if force_followup:
+        mode = "followup"
+    elif force_command:
         mode = "command"
     elif _is_feishu_ds_bound_source(source, user_config):
         mode = "binding"
@@ -310,6 +549,7 @@ def resolve_gateway_ds_routing(
     source: Any,
     user_config: Mapping[str, Any] | None = None,
     force_command: bool = False,
+    force_followup: bool = False,
 ) -> GatewayDSRoutingDecision:
     """Resolve whether a gateway message should be routed through DS mode.
 
@@ -327,6 +567,7 @@ def resolve_gateway_ds_routing(
         source=source,
         user_config=user_config,
         force_command=force_command,
+        force_followup=force_followup,
         question=clean_question,
     )
     if not session_policy.active:
@@ -339,7 +580,11 @@ def resolve_gateway_ds_routing(
         mode=session_policy.mode,
         question=clean_question,
         caller_user_id=caller_user_id,
-        user_message=build_hermes_user_message(clean_question, caller_user_id=caller_user_id),
+        user_message=build_hermes_user_message(
+            clean_question,
+            caller_user_id=caller_user_id,
+            followup=(session_policy.mode == "followup"),
+        ),
         enabled_toolsets=tuple(DEFAULT_HERMES_TOOLSETS),
         replace_toolsets=True,
         ds_mode=True,

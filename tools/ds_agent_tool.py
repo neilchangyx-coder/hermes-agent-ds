@@ -57,6 +57,8 @@ def ds_context_build(question: str, caller_user_id: str | None = None, kb_availa
         "ok": prefetch.context_token is not None,
         "data": {
             "ds_run_id": state.ds_run_id,
+            "session_id": state.session_id,
+            "turn_id": state.turn_id,
             "caller_user_id": state.caller_user_id,
             "bio": bio_payload,
             "curated_snapshot": prefetch.curated_snapshot.to_dict(),
@@ -70,21 +72,28 @@ def ds_context_build(question: str, caller_user_id: str | None = None, kb_availa
     return _attach_workflow_step(payload, workflow_step)
 
 
-def ds_catalog_resolve(ds_run_id: str, business_term: str, kind: str = "metric") -> str:
+def _sq_tag(sub_question_id: str | None) -> str:
+    if not sub_question_id:
+        return ""
+    return f"[{sub_question_id}] "
+
+
+def ds_catalog_resolve(ds_run_id: str, business_term: str, kind: str = "metric", sub_question_id: str | None = None) -> str:
     try:
         state = STORE.require_run(ds_run_id)
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.catalog_resolve(business_term, kind)
     state.add_tool_event("catalog_resolve", result.to_dict())
+    step_name = f"{_sq_tag(sub_question_id)}Catalog Resolve"
     if result.ok:
         workflow_step = state.add_workflow_step(
-            "Catalog Resolve",
-            f"Resolved {kind} '{business_term}' → {result.data.get('table')}::{result.data.get('column', result.data.get('name'))} [{business_term}].",
+            step_name,
+            f"Resolved {kind} '{business_term}' → {result.data.get('table')}::{result.data.get('column', result.data.get('name'))}.",
         )
     else:
         workflow_step = state.add_workflow_step(
-            "Catalog Resolve",
+            step_name,
             result.error or f"Failed to resolve {kind} '{business_term}'.",
             status="refused",
         )
@@ -94,21 +103,22 @@ def ds_catalog_resolve(ds_run_id: str, business_term: str, kind: str = "metric")
     return _json({"ok": False, "error": "Invalid catalog resolve payload"})
 
 
-def ds_sql_plan_validate(ds_run_id: str, plan: dict[str, Any], context_token: str | None = None) -> str:
+def ds_sql_plan_validate(ds_run_id: str, plan: dict[str, Any], context_token: str | None = None, sub_question_id: str | None = None) -> str:
     try:
         state = STORE.require_run(ds_run_id)
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.sql_plan_validate(query_plan_from_dict(plan), context_token)
     state.add_tool_event("sql_plan_validate", result.to_dict())
+    step_name = f"{_sq_tag(sub_question_id)}SQL Plan Validation"
     if result.ok:
         workflow_step = state.add_workflow_step(
-            "SQL Plan Validation",
-            f"Validated {plan.get('metric')} on {plan.get('table')} → {result.data.get('validated_query_id')} [{plan.get('metric')}].",
+            step_name,
+            f"Validated {plan.get('metric')} on {plan.get('table')} → {result.data.get('validated_query_id')}.",
         )
     else:
         workflow_step = state.add_workflow_step(
-            "SQL Plan Validation",
+            step_name,
             result.refusal_reason or result.error or "SQL plan validation failed.",
             status="refused",
         )
@@ -118,21 +128,22 @@ def ds_sql_plan_validate(ds_run_id: str, plan: dict[str, Any], context_token: st
     return _json({"ok": False, "error": "Invalid SQL plan validation payload"})
 
 
-def ds_warehouse_query(ds_run_id: str, validated_query_id: str) -> str:
+def ds_warehouse_query(ds_run_id: str, validated_query_id: str, sub_question_id: str | None = None) -> str:
     try:
         state = STORE.require_run(ds_run_id)
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
     result = state.runtime.warehouse_query(validated_query_id)
     state.add_tool_event("warehouse_query", result.to_dict())
+    step_name = f"{_sq_tag(sub_question_id)}Warehouse Query"
     if result.ok:
         workflow_step = state.add_workflow_step(
-            "Warehouse Query",
+            step_name,
             f"Queried {validated_query_id} → {result.data.get('row_count', 0)} row(s).",
         )
     else:
         workflow_step = state.add_workflow_step(
-            "Warehouse Query",
+            step_name,
             result.refusal_reason or result.error or "Warehouse query failed.",
             status="refused",
         )
@@ -142,7 +153,7 @@ def ds_warehouse_query(ds_run_id: str, validated_query_id: str) -> str:
     return _json({"ok": False, "error": "Invalid warehouse query payload"})
 
 
-def ds_side_channel_lookup(ds_run_id: str, kind: str, id_or_feature: str, after: str | None = None) -> str:
+def ds_side_channel_lookup(ds_run_id: str, kind: str, id_or_feature: str, after: str | None = None, sub_question_id: str | None = None) -> str:
     try:
         state = STORE.require_run(ds_run_id)
     except KeyError as exc:
@@ -159,15 +170,16 @@ def ds_side_channel_lookup(ds_run_id: str, kind: str, id_or_feature: str, after:
     else:
         return _tool_error(f"Unknown side-channel kind: {kind}")
     state.add_tool_event(tool_name, result.to_dict())
+    step_name = f"{_sq_tag(sub_question_id)}Side Channel Lookup"
     if result.ok:
         summary = f"Fetched {kind} side-channel evidence for '{id_or_feature}'."
         if kind == "lark":
             threads = result.data.get("threads", []) if isinstance(result.data, dict) else []
             summary = f"Fetched {len(threads)} Lark thread(s) for '{id_or_feature}'."
-        workflow_step = state.add_workflow_step("Side Channel Lookup", summary)
+        workflow_step = state.add_workflow_step(step_name, summary)
     else:
         workflow_step = state.add_workflow_step(
-            "Side Channel Lookup",
+            step_name,
             result.error or f"{kind} lookup failed for '{id_or_feature}'.",
             status="refused",
         )
@@ -186,8 +198,8 @@ def ds_record_finding(ds_run_id: str, finding: dict[str, Any]) -> str:
     qid = finding.get("sub_question_id") or finding.get("qid") or "unknown"
     finding_status = str(finding.get("status", "")).strip().lower() or "answered"
     workflow_step = state.add_workflow_step(
-        "Finding Recorded",
-        f"{qid}: {finding_status}.",
+        f"[{qid}] Finding Recorded",
+        f"{finding_status}.",
         status="partial" if finding_status == "partial" else "completed",
     )
     return _attach_workflow_step(
@@ -196,18 +208,74 @@ def ds_record_finding(ds_run_id: str, finding: dict[str, Any]) -> str:
     )
 
 
-def ds_trace_get(ds_run_id: str, final_answer: str | None = None, persist_to_hermes_memory: bool = True) -> str:
+def ds_trace_get(ds_run_id: str, final_answer: str | None = None, persist_to_hermes_memory: bool = False) -> str:
     try:
         state = STORE.require_run(ds_run_id)
         workflow_step = state.add_workflow_step(
             "Trace Finalization",
-            "Redacting the DS trace and preparing Hermes memory handoff.",
+            "Redacting the DS trace and finalizing the active-run scratchpad.",
         )
-        trace = STORE.record_trace(ds_run_id, final_answer=final_answer)
+        if final_answer:
+            state.set_final_answer(final_answer)
         hermes_memory_entry = STORE.hermes_memory_entry(ds_run_id)
-        memory_result = STORE.persist_to_hermes_memory(ds_run_id) if persist_to_hermes_memory else {"success": False, "skipped": True}
+        memory_result = (
+            STORE.persist_to_hermes_memory(ds_run_id)
+            if persist_to_hermes_memory
+            else {
+                "success": True,
+                "skipped": True,
+                "persisted": False,
+                "message": "Long-term memory persistence is opt-in. Redacted trace finalized.",
+            }
+        )
     except KeyError as exc:
         return _tool_error(str(exc), "unknown_ds_run_id")
+
+    if memory_result.get("skipped"):
+        mem_status = "skipped"
+        mem_detail = str(
+            memory_result.get("message")
+            or "Layer 2 Built-in Long-term Memory skipped (opt-in). Layer 3 Session History keeps the redacted trace."
+        )
+    elif memory_result.get("success"):
+        mem_status = "written"
+        mem_detail = "Layer 2 Built-in Long-term Memory wrote the compact DS summary."
+    else:
+        mem_status = "failed"
+        mem_detail = "Layer 2 Built-in Long-term Memory write failed: " + str(
+            memory_result.get("error", "Long-term memory persistence failed.")
+        )
+    memory_layers = {
+        "layer1_current_working_memory": {
+            "label": "Current Working Memory",
+            "status": "active",
+            "detail": (
+                f"Active DS scratchpad: ds_run_id={state.ds_run_id}, "
+                f"session_id={state.session_id}, turn_id={state.turn_id}, "
+                f"caller={state.caller_user_id or 'unknown'}."
+            ),
+        },
+        "layer2_builtin_long_term_memory": {
+            "label": "Built-in Long-term Memory",
+            "status": mem_status,
+            "detail": mem_detail,
+        },
+        "layer3_session_history": {
+            "label": "Session History",
+            "status": "finalized",
+            "detail": (
+                f"Redacted trace finalized for session_id={state.session_id}, "
+                f"turn_id={state.turn_id}."
+            ),
+        },
+    }
+    state.add_workflow_step(
+        f"Memory Write [{mem_status}]",
+        mem_detail,
+        status="completed" if mem_status in {"written", "skipped"} else "refused",
+    )
+    trace = STORE.record_trace(ds_run_id)
+
     return _attach_workflow_step(
         {
             "ok": True,
@@ -215,11 +283,13 @@ def ds_trace_get(ds_run_id: str, final_answer: str | None = None, persist_to_her
                 "trace": trace,
                 "hermes_memory_entry": hermes_memory_entry,
                 "hermes_memory_result": memory_result,
+                "memory_layers": memory_layers,
                 "memory_instruction": (
-                    "This tool writes hermes_memory_entry to Hermes built-in memory "
-                    "when persist_to_hermes_memory is true. If the write failed or "
-                    "was skipped, the parent may call the built-in memory tool with "
-                    "action='add', target='memory', content=hermes_memory_entry."
+                    "This tool always returns hermes_memory_entry, but long-term "
+                    "memory persistence is opt-in. Leave persist_to_hermes_memory "
+                    "false for normal DS runs. Set it to true only when the user "
+                    "explicitly asks to remember/save the finding or an approved "
+                    "memory-review flow authorizes it."
                 ),
             },
         },
@@ -253,9 +323,11 @@ registry.register(
         "description": (
             "Prototype DS agent: reconstruct business intent, create a DS run, and "
             "mint a context_token before warehouse analysis. If no context_token is "
-            "returned, warehouse access is blocked, but the same ds_run_id can still "
-            "be used with ds_side_channel_lookup for a clearly-labeled provisional "
-            "answer from experiment, dashboard, and Lark evidence."
+            "returned, warehouse access is blocked. If the missing scope is an "
+            "unresolved time_window, ask a clarifying question instead of guessing. "
+            "Only use the same ds_run_id with ds_side_channel_lookup for a "
+            "clearly-labeled provisional answer when the remaining scope is already "
+            "specific enough and you are not silently choosing the period."
         ),
         "parameters": {
             "type": "object",
@@ -286,6 +358,7 @@ registry.register(
                 "ds_run_id": {"type": "string"},
                 "business_term": {"type": "string"},
                 "kind": {"type": "string", "enum": ["metric", "entity"], "default": "metric"},
+                "sub_question_id": {"type": "string", "description": "Tag this call with the sub-question it serves (e.g. sq1, sq2). Shown in the workflow log."},
             },
             "required": ["ds_run_id", "business_term"],
         },
@@ -294,6 +367,7 @@ registry.register(
         ds_run_id=args.get("ds_run_id", ""),
         business_term=args.get("business_term", ""),
         kind=args.get("kind", "metric"),
+        sub_question_id=args.get("sub_question_id"),
     ),
 )
 
@@ -321,6 +395,7 @@ registry.register(
                     },
                     "required": ["metric", "table", "filters", "time_window"],
                 },
+                "sub_question_id": {"type": "string", "description": "Tag this call with the sub-question it serves (e.g. sq1, sq2). Shown in the workflow log."},
             },
             "required": ["ds_run_id", "context_token", "plan"],
         },
@@ -329,6 +404,7 @@ registry.register(
         ds_run_id=args.get("ds_run_id", ""),
         plan=args.get("plan", {}),
         context_token=args.get("context_token"),
+        sub_question_id=args.get("sub_question_id"),
     ),
 )
 
@@ -343,6 +419,7 @@ registry.register(
             "properties": {
                 "ds_run_id": {"type": "string"},
                 "validated_query_id": {"type": "string"},
+                "sub_question_id": {"type": "string", "description": "Tag this call with the sub-question it serves (e.g. sq1, sq2). Shown in the workflow log."},
             },
             "required": ["ds_run_id", "validated_query_id"],
         },
@@ -350,6 +427,7 @@ registry.register(
     handler=lambda args, **kw: ds_warehouse_query(
         ds_run_id=args.get("ds_run_id", ""),
         validated_query_id=args.get("validated_query_id", ""),
+        sub_question_id=args.get("sub_question_id"),
     ),
 )
 
@@ -371,6 +449,7 @@ registry.register(
                 "kind": {"type": "string", "enum": ["dashboard", "experiment", "lark"]},
                 "id_or_feature": {"type": "string"},
                 "after": {"type": "string", "description": "Optional lower bound date for Lark lookups."},
+                "sub_question_id": {"type": "string", "description": "Tag this call with the sub-question it serves (e.g. sq4). Shown in the workflow log."},
             },
             "required": ["ds_run_id", "kind", "id_or_feature"],
         },
@@ -380,6 +459,7 @@ registry.register(
         kind=args.get("kind", ""),
         id_or_feature=args.get("id_or_feature", ""),
         after=args.get("after"),
+        sub_question_id=args.get("sub_question_id"),
     ),
 )
 
@@ -406,7 +486,12 @@ registry.register(
     toolset="ds_analysis",
     schema={
         "name": "ds_trace_get",
-        "description": "Return the redacted DS run trace and persist a compact DS run summary to Hermes built-in memory.",
+        "description": (
+            "Return the redacted DS run trace and finalize the active-run DS scratchpad. "
+            "By default this does not write Hermes built-in long-term memory. Set "
+            "persist_to_hermes_memory=true only when the user explicitly asks to "
+            "remember/save the finding or an approved memory-review flow authorizes it."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
@@ -414,7 +499,13 @@ registry.register(
                 "final_answer": {"type": "string"},
                 "persist_to_hermes_memory": {
                     "type": "boolean",
-                    "description": "Default true. Save the compact run summary to Hermes built-in memory for cross-task recall.",
+                    "default": False,
+                    "description": (
+                        "Default false. Leave false for normal DS runs so only the redacted "
+                        "trace/session history is finalized. Set true only when the user "
+                        "explicitly asks to remember/save the finding or an approved "
+                        "memory-review flow authorizes long-term persistence."
+                    ),
                 },
             },
             "required": ["ds_run_id"],
@@ -423,7 +514,7 @@ registry.register(
     handler=lambda args, **kw: ds_trace_get(
         args.get("ds_run_id", ""),
         args.get("final_answer"),
-        args.get("persist_to_hermes_memory", True),
+        args.get("persist_to_hermes_memory", False),
     ),
 )
 

@@ -22,8 +22,11 @@ specialized child agents via `delegate_task`.
 
 ## Coordinator Contract
 
-You are the coordinator. Do not answer from priors. Hermes owns durable
+You are the coordinator. Do not answer from priors. Hermes owns curated durable
 memory and cross-task recall; DS tools own only active-run analysis state.
+Treat DS run state as current working memory for the active session:
+question, session/turn id, caller identity, reasoning details, capability
+handles, and the redacted workflow trace.
 
 1. Use any recalled Hermes memory context already present in the turn. If the
    user references a prior DS run that is not in memory context, call the
@@ -42,12 +45,16 @@ memory and cross-task recall; DS tools own only active-run analysis state.
 5. Set `caller_user_id` to a stable human identity. If the platform did not
    provide one, use `demo.ds@example.com` for prototype runs.
 6. If `ds_context_build` returns no `context_token`, do not call SQL tools.
-   If the BIO or retrieved docs still point to a likely feature or experiment,
-   use `ds_side_channel_lookup` to produce a clearly-labeled provisional answer
-   from experiment, dashboard, and Lark evidence. State the assumptions about
-   the missing metric or time window, then ask a short follow-up for precise
-   warehouse-backed analysis. If the BIO cannot identify a likely scope, surface
-   the returned `clarify_question` or refusal reason instead.
+   If `time_window` is unresolved, ask the returned `clarify_question` and stop.
+   Do not use `ds_side_channel_lookup` to silently choose a period for broad
+   prompts like "How did Flash Sale perform?"
+   If the scope is otherwise specific enough and the BIO or retrieved docs still
+   point to a likely feature or experiment, you may use `ds_side_channel_lookup`
+   to produce a clearly-labeled provisional answer from experiment, dashboard,
+   and Lark evidence. State the assumptions about the missing scope and ask a
+   short follow-up for precise warehouse-backed analysis. If the BIO cannot
+   identify a likely scope, surface the returned `clarify_question` or refusal
+   reason instead.
 7. If a token exists, decompose the question into 3-5 sub-questions.
 8. Use `delegate_task` batch mode for child analysts. Each child prompt must
    include:
@@ -61,13 +68,16 @@ memory and cross-task recall; DS tools own only active-run analysis state.
    rows, SQL, or sources.
 10. Merge child outputs into a final answer with direct answer, BIO, child
    findings, SQL summaries, sources, and caveats.
-11. Call `ds_trace_get` once at the end with the final answer and
-    `persist_to_hermes_memory=true`. It returns a redacted trace,
-    `hermes_memory_entry`, and `hermes_memory_result`.
-12. If `hermes_memory_result.success` is false and the run produced durable
-    domain context, call the built-in `memory` tool yourself:
-    `memory(action="add", target="memory", content=<hermes_memory_entry>)`.
-    Hermes memory is the only durable memory path for DS runs. Do not use
+11. Call `ds_trace_get` once at the end with the final answer to finalize
+    and redact the trace.
+12. Default `persist_to_hermes_memory=false`.
+13. Only set `persist_to_hermes_memory=true` if the user explicitly asks to
+    remember/save the finding, or if a future approved memory-review flow
+    authorizes it.
+14. `ds_trace_get` still returns `hermes_memory_entry` and
+    `hermes_memory_result`, but skipped persistence is normal and should not
+    be treated as an error.
+15. Hermes memory is the only durable memory path for DS runs. Do not use
     DS-local state for cross-task recall.
 
 ## Child Delegation Pattern
@@ -160,6 +170,8 @@ Use this structure:
 ## Safety Rules
 
 - No `context_token`, no SQL.
+- If `time_window` is unresolved, ask a follow-up instead of guessing or using
+  side-channel evidence to pick a period.
 - No `validated_query_id`, no warehouse query.
 - No caller identity, warehouse tools must fail closed.
 - Treat warehouse rows as transient evidence. Do not write raw rows into Hermes

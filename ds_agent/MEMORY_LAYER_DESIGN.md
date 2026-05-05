@@ -219,7 +219,7 @@ The Hermes-integrated path is in `ds_agent/hermes_agent.py`. `HermesDSAgent` wra
 DEFAULT_HERMES_TOOLSETS = ["ds_analysis", "delegation", "memory", "session_search"]
 ```
 
-The wrapper injects local DS skill instructions and tells Hermes to call `ds_context_build` first, delegate sub-analysis, then call `ds_trace_get` with `persist_to_hermes_memory=true`.
+The wrapper injects local DS skill instructions and tells Hermes to call `ds_context_build` first, delegate sub-analysis, then call `ds_trace_get` to finalize the redacted trace. Long-term memory persistence is opt-in and only enabled when the user explicitly asks to remember/save the finding or an approved memory-review flow authorizes it.
 
 ## Data Retention and Redaction
 
