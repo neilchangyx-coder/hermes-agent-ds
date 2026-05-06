@@ -55,6 +55,36 @@ class TestGetCustomProviderContextLength:
             == 500_000
         )
 
+    def test_query_string_insensitive_when_config_has_query(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1?api-version=2024-03-01-preview",
+                "models": {"m": {"context_length": 500_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_context_length(
+                "m", "https://example.invalid/v1", custom
+            )
+            == 500_000
+        )
+
+    def test_query_string_insensitive_when_runtime_has_query(self):
+        custom = [
+            {
+                "base_url": "https://example.invalid/v1",
+                "models": {"m": {"context_length": 500_000}},
+            }
+        ]
+        assert (
+            get_custom_provider_context_length(
+                "m",
+                "https://example.invalid/v1?api-version=2024-03-01-preview",
+                custom,
+            )
+            == 500_000
+        )
+
     def test_returns_none_when_url_does_not_match(self):
         custom = [
             {

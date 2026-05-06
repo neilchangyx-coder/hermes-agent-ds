@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 
 SubQuestionType = Literal["descriptive", "diagnostic", "action"]
+WorkflowStepStatus = Literal["completed", "partial", "refused"]
 
 
 @dataclass(frozen=True)
@@ -165,6 +166,39 @@ class Finding:
     caveats: list[str] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class WorkflowStep:
+    step_no: int
+    step_name: str
+    status: WorkflowStepStatus
+    detail: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_no": self.step_no,
+            "step_name": self.step_name,
+            "status": self.status,
+            "detail": self.detail,
+        }
+
+
+def append_workflow_step(
+    steps: list[dict[str, Any]],
+    *,
+    step_name: str,
+    detail: str,
+    status: WorkflowStepStatus = "completed",
+) -> WorkflowStep:
+    step = WorkflowStep(
+        step_no=len(steps) + 1,
+        step_name=str(step_name or "").strip() or "Unnamed Step",
+        status=status,
+        detail=str(detail or "").strip(),
+    )
+    steps.append(step.to_dict())
+    return step
+
+
 @dataclass
 class AgentRun:
     session_id: str
@@ -176,6 +210,11 @@ class AgentRun:
     findings: list[Finding]
     final_answer: str
     redacted_trace: dict[str, Any]
+    reasoning_details: list[str] = field(default_factory=list)
+    workflow_steps: list[dict[str, Any]] = field(default_factory=list)
+    memory_flush_notes: list[str] = field(default_factory=list)
+    frozen_memory_snapshot: dict[str, str] | None = None
+    external_recall_block: str = ""
 
 
 @dataclass(frozen=True)

@@ -25,6 +25,11 @@ from typing import Dict, Any, List, Optional, Union
 from agent.auxiliary_client import async_call_llm, extract_content_or_reasoning
 MAX_SESSION_CHARS = 100_000
 MAX_SUMMARY_TOKENS = 10000
+_GENERIC_RECAP_PATTERNS = (
+    re.compile(r"^(summari[sz]e|recap|review)\s+(our\s+)?(previous|last|recent)\s+(chat|conversation|session)\b"),
+    re.compile(r"^what\s+(were|did)\s+we\s+(working on|do)\s+(last time|recently)\b"),
+    re.compile(r"^(continue|pick up)\b.*\b(where we left off|last time)\b"),
+)
 
 
 def _get_session_search_max_concurrency(default: int = 3) -> int:
@@ -46,6 +51,24 @@ def _get_session_search_max_concurrency(default: int = 3) -> int:
     except (TypeError, ValueError):
         return default
     return max(1, min(value, 5))
+
+
+def _is_generic_recap_query(query: str) -> bool:
+    """Return True when the query is asking for a recap rather than a topic search."""
+
+    normalized = re.sub(r"\s+", " ", str(query or "").strip().lower())
+    if not normalized:
+        return False
+    if normalized in {
+        "last chat",
+        "previous chat",
+        "last conversation",
+        "previous conversation",
+        "previous session",
+        "last session",
+    }:
+        return True
+    return any(pattern.search(normalized) for pattern in _GENERIC_RECAP_PATTERNS)
 
 
 def _format_timestamp(ts: Union[int, float, str, None]) -> str:
@@ -257,6 +280,131 @@ async def _summarize_session(
                 return None
 
 
+def _resolve_to_parent_session_id(db, session_id: Optional[str]) -> Optional[str]:
+    """Walk delegation/compression lineage to the root parent session ID."""
+
+    sid = session_id
+    visited = set()
+    while sid and sid not in visited:
+        visited.add(sid)
+        try:
+            session = db.get_session(sid)
+            if not session:
+                break
+            parent = session.get("parent_session_id")
+            if parent:
+                sid = parent
+            else:
+                break
+        except Exception as e:
+            logging.debug(
+                "Error resolving parent for session %s: %s",
+                sid,
+                e,
+                exc_info=True,
+            )
+            break
+    return sid
+
+
+def _list_recent_recap_candidates(
+    db,
+    *,
+    limit: int,
+    current_session_id: Optional[str] = None,
+) -> list[dict[str, Any]]:
+    """Return recent prior sessions for the current source/user for recap fallback."""
+
+    if not current_session_id:
+        return []
+
+    current_root = _resolve_to_parent_session_id(db, current_session_id)
+    current_session = db.get_session(current_session_id)
+    if not current_session:
+        return []
+    current_source = (current_session or {}).get("source")
+    current_user_id = (current_session or {}).get("user_id")
+
+    sessions = db.list_sessions_rich(
+        limit=limit + 10,
+        exclude_sources=list(_HIDDEN_SESSION_SOURCES),
+        order_by_last_active=True,
+    )
+
+    results = []
+    for session in sessions:
+        sid = session.get("id", "")
+        if current_root and sid == current_root:
+            continue
+        if current_session_id and sid == current_session_id:
+            continue
+        if session.get("parent_session_id"):
+            continue
+        if current_source and session.get("source") != current_source:
+            continue
+        if current_user_id and session.get("user_id") != current_user_id:
+            continue
+        results.append(session)
+        if len(results) >= limit:
+            break
+    return results
+
+
+def _run_session_summaries(
+    tasks: list[tuple[str, dict[str, Any], str, dict[str, Any]]],
+    query: str,
+) -> list[dict[str, Any]]:
+    """Summarize prepared session tasks and return rendered entries."""
+
+    if not tasks:
+        return []
+
+    async def _summarize_all() -> List[Union[str, Exception]]:
+        """Summarize all sessions with bounded concurrency."""
+        max_concurrency = min(_get_session_search_max_concurrency(), max(1, len(tasks)))
+        semaphore = asyncio.Semaphore(max_concurrency)
+
+        async def _bounded_summary(text: str, meta: Dict[str, Any]) -> Optional[str]:
+            async with semaphore:
+                return await _summarize_session(text, query, meta)
+
+        coros = [
+            _bounded_summary(text, meta)
+            for _, _, text, meta in tasks
+        ]
+        return await asyncio.gather(*coros, return_exceptions=True)
+
+    from model_tools import _run_async
+
+    results = _run_async(_summarize_all())
+
+    summaries = []
+    for (session_id, match_info, conversation_text, _), result in zip(tasks, results):
+        if isinstance(result, Exception):
+            logging.warning(
+                "Failed to summarize session %s: %s",
+                session_id, result, exc_info=True,
+            )
+            result = None
+
+        entry = {
+            "session_id": session_id,
+            "when": _format_timestamp(match_info.get("session_started")),
+            "source": match_info.get("source", "unknown"),
+            "model": match_info.get("model"),
+        }
+
+        if result:
+            entry["summary"] = result
+        else:
+            preview = (conversation_text[:500] + "\n…[truncated]") if conversation_text else "No preview available."
+            entry["summary"] = f"[Raw preview — summarization unavailable]\n{preview}"
+
+        summaries.append(entry)
+
+    return summaries
+
+
 # Sources that are excluded from session browsing/searching by default.
 # Third-party integrations (Paperclip agents, etc.) tag their sessions with
 # HERMES_SESSION_SOURCE=tool so they don't clutter the user's session history.
@@ -369,6 +517,64 @@ def session_search(
         )
 
         if not raw_results:
+            if _is_generic_recap_query(query):
+                recent_candidates = _list_recent_recap_candidates(
+                    db,
+                    limit=limit,
+                    current_session_id=current_session_id,
+                )
+                if recent_candidates:
+                    recap_tasks = []
+                    for candidate in recent_candidates:
+                        session_id = candidate.get("id", "")
+                        try:
+                            messages = db.get_messages_as_conversation(session_id)
+                            if not messages:
+                                continue
+                            session_meta = db.get_session(session_id) or candidate
+                            conversation_text = _format_conversation(messages)
+                            recap_tasks.append((
+                                session_id,
+                                {
+                                    "session_started": candidate.get("started_at"),
+                                    "source": candidate.get("source", "unknown"),
+                                    "model": candidate.get("model"),
+                                },
+                                conversation_text,
+                                session_meta,
+                            ))
+                        except Exception as e:
+                            logging.warning(
+                                "Failed to prepare recent recap session %s: %s",
+                                session_id,
+                                e,
+                                exc_info=True,
+                            )
+                    if recap_tasks:
+                        try:
+                            recap_summaries = _run_session_summaries(recap_tasks, query)
+                        except concurrent.futures.TimeoutError:
+                            logging.warning(
+                                "Recent recap summarization timed out after 60 seconds",
+                                exc_info=True,
+                            )
+                            return json.dumps({
+                                "success": False,
+                                "error": "Session summarization timed out. Try again with a more specific prompt.",
+                            }, ensure_ascii=False)
+                        return json.dumps({
+                            "success": True,
+                            "query": query,
+                            "mode": "recent_recap_fallback",
+                            "results": recap_summaries,
+                            "count": len(recap_summaries),
+                            "sessions_searched": len(recent_candidates),
+                            "message": (
+                                "No direct keyword matches found. Summarized recent prior sessions "
+                                "for this source/user because the query looked like a recap request."
+                            ),
+                        }, ensure_ascii=False)
+
             return json.dumps({
                 "success": True,
                 "query": query,
@@ -377,35 +583,8 @@ def session_search(
                 "message": "No matching sessions found.",
             }, ensure_ascii=False)
 
-        # Resolve child sessions to their parent — delegation stores detailed
-        # content in child sessions, but the user's conversation is the parent.
-        def _resolve_to_parent(session_id: str) -> str:
-            """Walk delegation chain to find the root parent session ID."""
-            visited = set()
-            sid = session_id
-            while sid and sid not in visited:
-                visited.add(sid)
-                try:
-                    session = db.get_session(sid)
-                    if not session:
-                        break
-                    parent = session.get("parent_session_id")
-                    if parent:
-                        sid = parent
-                    else:
-                        break
-                except Exception as e:
-                    logging.debug(
-                        "Error resolving parent for session %s: %s",
-                        sid,
-                        e,
-                        exc_info=True,
-                    )
-                    break
-            return sid
-
         current_lineage_root = (
-            _resolve_to_parent(current_session_id) if current_session_id else None
+            _resolve_to_parent_session_id(db, current_session_id) if current_session_id else None
         )
 
         # Group by resolved (parent) session_id, dedup, skip the current
@@ -414,7 +593,7 @@ def session_search(
         seen_sessions = {}
         for result in raw_results:
             raw_sid = result["session_id"]
-            resolved_sid = _resolve_to_parent(raw_sid)
+            resolved_sid = _resolve_to_parent_session_id(db, raw_sid)
             # Skip the current session lineage — the agent already has that
             # context, even if older turns live in parent fragments.
             if current_lineage_root and resolved_sid == current_lineage_root:
@@ -447,31 +626,8 @@ def session_search(
                     exc_info=True,
                 )
 
-        # Summarize all sessions in parallel
-        async def _summarize_all() -> List[Union[str, Exception]]:
-            """Summarize all sessions with bounded concurrency."""
-            max_concurrency = min(_get_session_search_max_concurrency(), max(1, len(tasks)))
-            semaphore = asyncio.Semaphore(max_concurrency)
-
-            async def _bounded_summary(text: str, meta: Dict[str, Any]) -> Optional[str]:
-                async with semaphore:
-                    return await _summarize_session(text, query, meta)
-
-            coros = [
-                _bounded_summary(text, meta)
-                for _, _, text, meta in tasks
-            ]
-            return await asyncio.gather(*coros, return_exceptions=True)
-
         try:
-            # Use _run_async() which properly manages event loops across
-            # CLI, gateway, and worker-thread contexts.  The previous
-            # pattern (asyncio.run() in a ThreadPoolExecutor) created a
-            # disposable event loop that conflicted with cached
-            # AsyncOpenAI/httpx clients bound to a different loop,
-            # causing deadlocks in gateway mode (#2681).
-            from model_tools import _run_async
-            results = _run_async(_summarize_all())
+            summaries = _run_session_summaries(tasks, query)
         except concurrent.futures.TimeoutError:
             logging.warning(
                 "Session summarization timed out after 60 seconds",
@@ -481,32 +637,6 @@ def session_search(
                 "success": False,
                 "error": "Session summarization timed out. Try a more specific query or reduce the limit.",
             }, ensure_ascii=False)
-
-        summaries = []
-        for (session_id, match_info, conversation_text, _), result in zip(tasks, results):
-            if isinstance(result, Exception):
-                logging.warning(
-                    "Failed to summarize session %s: %s",
-                    session_id, result, exc_info=True,
-                )
-                result = None
-
-            entry = {
-                "session_id": session_id,
-                "when": _format_timestamp(match_info.get("session_started")),
-                "source": match_info.get("source", "unknown"),
-                "model": match_info.get("model"),
-            }
-
-            if result:
-                entry["summary"] = result
-            else:
-                # Fallback: raw preview so matched sessions aren't silently
-                # dropped when the summarizer is unavailable (fixes #3409).
-                preview = (conversation_text[:500] + "\n…[truncated]") if conversation_text else "No preview available."
-                entry["summary"] = f"[Raw preview — summarization unavailable]\n{preview}"
-
-            summaries.append(entry)
 
         return json.dumps({
             "success": True,

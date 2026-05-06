@@ -1,4 +1,5 @@
 import sys
+import tempfile
 import types
 from types import SimpleNamespace
 
@@ -21,6 +22,11 @@ def _no_codex_backoff(monkeypatch):
     monkeypatch.setattr(_time, "sleep", lambda *_a, **_k: None)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_hermes_home(monkeypatch):
+    _set_test_hermes_home(monkeypatch)
+
+
 def _patch_agent_bootstrap(monkeypatch):
     monkeypatch.setattr(
         run_agent,
@@ -37,6 +43,13 @@ def _patch_agent_bootstrap(monkeypatch):
         ],
     )
     monkeypatch.setattr(run_agent, "check_toolset_requirements", lambda: {})
+
+
+def _set_test_hermes_home(monkeypatch):
+    test_home = tempfile.mkdtemp(prefix="hermes-test-home-")
+    monkeypatch.setenv("HERMES_HOME", test_home)
+    monkeypatch.setattr(run_agent, "_hermes_home", run_agent.Path(test_home))
+    return test_home
 
 
 def _build_agent(monkeypatch):
@@ -69,6 +82,28 @@ def _build_copilot_agent(monkeypatch, *, model="gpt-5.4"):
         api_key="gh-token",
         quiet_mode=True,
         max_iterations=4,
+        skip_context_files=True,
+        skip_memory=True,
+    )
+    agent._cleanup_task_resources = lambda task_id: None
+    agent._persist_session = lambda messages, history=None: None
+    agent._save_trajectory = lambda messages, user_message, completed: None
+    agent._save_session_log = lambda messages: None
+    return agent
+
+
+def _build_custom_responses_agent(monkeypatch, *, max_tokens=None):
+    _patch_agent_bootstrap(monkeypatch)
+
+    agent = run_agent.AIAgent(
+        model="gpt-5.4-pro-2026-03-05",
+        provider="custom",
+        api_mode="codex_responses",
+        base_url="https://aidp.example.test/api/modelhub/online",
+        api_key="custom-token",
+        quiet_mode=True,
+        max_iterations=4,
+        max_tokens=max_tokens,
         skip_context_files=True,
         skip_memory=True,
     )
@@ -122,6 +157,22 @@ def _codex_incomplete_message_response(text: str):
         usage=SimpleNamespace(input_tokens=4, output_tokens=2, total_tokens=6),
         status="in_progress",
         model="gpt-5-codex",
+    )
+
+
+def _codex_output_limited_response(text: str):
+    return SimpleNamespace(
+        output=[
+            SimpleNamespace(
+                type="message",
+                status="completed",
+                content=[SimpleNamespace(type="output_text", text=text)],
+            )
+        ],
+        usage=SimpleNamespace(input_tokens=4, output_tokens=2, total_tokens=6),
+        status="incomplete",
+        incomplete_details=SimpleNamespace(reason="max_output_tokens"),
+        model="gpt-5.4-pro-2026-03-05",
     )
 
 
@@ -313,6 +364,21 @@ def test_build_api_kwargs_codex(monkeypatch):
     assert "extra_body" not in kwargs
 
 
+def test_build_api_kwargs_custom_responses_prefers_ephemeral_max_output_tokens(monkeypatch):
+    agent = _build_custom_responses_agent(monkeypatch, max_tokens=1024)
+    agent._ephemeral_max_output_tokens = 8192
+
+    kwargs = agent._build_api_kwargs(
+        [
+            {"role": "system", "content": "You are Hermes."},
+            {"role": "user", "content": "Ping"},
+        ]
+    )
+
+    assert kwargs["max_output_tokens"] == 8192
+    assert agent._ephemeral_max_output_tokens is None
+
+
 def test_build_api_kwargs_codex_clamps_minimal_effort(monkeypatch):
     """'minimal' reasoning effort is clamped to 'low' on the Responses API.
 
@@ -483,6 +549,34 @@ def test_run_codex_stream_fallback_parses_create_stream_events(monkeypatch):
     assert calls["create"] == 1
     assert create_stream.closed is True
     assert response.output[0].content[0].text == "streamed create ok"
+
+
+def test_interruptible_api_call_uses_create_when_codex_streaming_disabled(monkeypatch):
+    agent = _build_agent(monkeypatch)
+    monkeypatch.setenv("HERMES_CODEX_DISABLE_STREAMING", "1")
+
+    created = {"calls": 0}
+
+    def _fake_create(**kwargs):
+        created["calls"] += 1
+        return _codex_message_response("create-only ok")
+
+    fake_client = SimpleNamespace(
+        responses=SimpleNamespace(create=_fake_create)
+    )
+
+    monkeypatch.setattr(agent, "_create_request_openai_client", lambda **kwargs: fake_client)
+    monkeypatch.setattr(agent, "_close_request_openai_client", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        agent,
+        "_run_codex_stream",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("stream path should be skipped")),
+    )
+
+    response = agent._interruptible_api_call(_codex_request_kwargs())
+
+    assert created["calls"] == 1
+    assert response.output[0].content[0].text == "create-only ok"
 
 
 def test_run_conversation_codex_plain_text(monkeypatch):
@@ -930,6 +1024,35 @@ def test_run_conversation_codex_continues_after_incomplete_interim_message(monke
         for msg in result["messages"]
     )
     assert any(msg.get("role") == "tool" and msg.get("tool_call_id") == "call_1" for msg in result["messages"])
+
+
+def test_run_conversation_codex_output_limit_uses_incomplete_continuation(monkeypatch):
+    agent = _build_custom_responses_agent(monkeypatch)
+    requests = []
+    responses = [
+        _codex_output_limited_response("I'll inspect the repo structure first."),
+        _codex_message_response("Architecture summary complete."),
+    ]
+
+    def _fake_api_call(api_kwargs):
+        requests.append(api_kwargs)
+        return responses.pop(0)
+
+    monkeypatch.setattr(agent, "_interruptible_api_call", _fake_api_call)
+
+    result = agent.run_conversation("analyze repo")
+
+    assert result["completed"] is True
+    assert result["final_response"] == "Architecture summary complete."
+    assert len(requests) == 2
+    assert "max_output_tokens" not in requests[0]
+    assert requests[1]["max_output_tokens"] == 8192
+    assert any(
+        msg.get("role") == "assistant"
+        and msg.get("finish_reason") == "incomplete"
+        and "inspect the repo structure" in (msg.get("content") or "")
+        for msg in result["messages"]
+    )
 
 
 def test_normalize_codex_response_marks_commentary_only_message_as_incomplete(monkeypatch):

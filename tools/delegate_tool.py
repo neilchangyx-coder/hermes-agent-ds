@@ -2288,11 +2288,17 @@ def _resolve_delegation_credentials(cfg: dict, parent_agent) -> dict:
             "api_mode": None,
         }
 
-    # Provider is configured — resolve full credentials
+    # Provider is configured — resolve full credentials. Honor inline
+    # delegation.api_key so users can pin child routing without also exporting
+    # the same secret as an environment variable.
     try:
         from hermes_cli.runtime_provider import resolve_runtime_provider
 
-        runtime = resolve_runtime_provider(requested=configured_provider)
+        runtime = resolve_runtime_provider(
+            requested=configured_provider,
+            explicit_api_key=configured_api_key,
+            target_model=configured_model or getattr(parent_agent, "model", None),
+        )
     except Exception as exc:
         raise ValueError(
             f"Cannot resolve delegation provider '{configured_provider}': {exc}. "
