@@ -931,6 +931,163 @@ class TestNewEndpoints:
             },
         ]
 
+    def test_playground_options_reuses_model_and_tool_discovery(self, monkeypatch):
+        import hermes_cli.web_server as web_server
+
+        monkeypatch.setattr(
+            web_server,
+            "_model_options_payload",
+            lambda max_models=50: {
+                "provider": "test-provider",
+                "model": "test-model",
+                "providers": [
+                    {
+                        "slug": "test-provider",
+                        "name": "Test Provider",
+                        "models": ["test-model"],
+                        "total_models": 1,
+                    }
+                ],
+            },
+        )
+        monkeypatch.setattr(
+            web_server,
+            "_toolsets_payload",
+            lambda: [
+                {
+                    "name": "web",
+                    "label": "Web",
+                    "description": "web tools",
+                    "enabled": True,
+                    "available": True,
+                    "configured": True,
+                    "tools": ["web_search"],
+                },
+                {
+                    "name": "terminal",
+                    "label": "Terminal",
+                    "description": "shell tools",
+                    "enabled": False,
+                    "available": False,
+                    "configured": True,
+                    "tools": ["terminal"],
+                },
+            ],
+        )
+
+        resp = self.client.get("/api/playground/options")
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["models"]["provider"] == "test-provider"
+        assert data["models"]["providers"][0]["models"] == ["test-model"]
+        assert data["toolsets"][0]["name"] == "web"
+        assert data["tools"] == ["terminal", "web_search"]
+        assert data["defaults"]["enabled_toolsets"] == ["web"]
+        assert data["defaults"]["enabled_tools"] == ["web_search"]
+        assert data["defaults"]["skip_memory"] is True
+
+    def test_playground_run_constructs_isolated_agent(self, monkeypatch):
+        import run_agent
+
+        created = {}
+
+        class FakeAgent:
+            def __init__(self, **kwargs):
+                created["kwargs"] = kwargs
+                self.shutdown_called = False
+                self.close_called = False
+                self.tools = [
+                    {"type": "function", "function": {"name": "web_search"}},
+                    {"type": "function", "function": {"name": "terminal"}},
+                ]
+                self.valid_tool_names = {"web_search", "terminal"}
+                created["agent"] = self
+
+            def run_conversation(self, user_message, system_message=None, task_id=None):
+                created["run"] = {
+                    "user_message": user_message,
+                    "system_message": system_message,
+                    "task_id": task_id,
+                }
+                return {
+                    "final_response": "done",
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "tool_calls": [
+                                {
+                                    "id": "call_1",
+                                    "function": {
+                                        "name": "web_search",
+                                        "arguments": "{\"query\":\"hi\"}",
+                                    },
+                                }
+                            ],
+                        },
+                        {
+                            "role": "tool",
+                            "tool_call_id": "call_1",
+                            "content": "{\"ok\":true}",
+                        },
+                    ],
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "cache_read_tokens": 2,
+                    "cache_write_tokens": 1,
+                    "reasoning_tokens": 0,
+                    "total_tokens": 18,
+                    "estimated_cost_usd": 0.001,
+                    "cost_status": "estimated",
+                    "cost_source": "test",
+                }
+
+            def shutdown_memory_provider(self):
+                self.shutdown_called = True
+
+            def close(self):
+                self.close_called = True
+
+        monkeypatch.setattr(run_agent, "AIAgent", FakeAgent)
+
+        resp = self.client.post(
+            "/api/playground/run",
+            json={
+                "provider": "test-provider",
+                "model": "test-model",
+                "system_prompt": "system",
+                "user_prompt": "hello",
+                "enabled_toolsets": ["web"],
+                "enabled_tools": ["web_search"],
+                "max_iterations": 3,
+                "skip_memory": True,
+                "save_trajectory": False,
+            },
+        )
+
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["ok"] is True
+        assert data["final_response"] == "done"
+        assert data["tool_calls"][0]["name"] == "web_search"
+        assert data["tool_calls"][0]["result"] == "{\"ok\":true}"
+        assert data["usage"]["input_tokens"] == 10
+        assert created["kwargs"]["platform"] == "playground"
+        assert created["kwargs"]["provider"] == "test-provider"
+        assert created["kwargs"]["model"] == "test-model"
+        assert created["kwargs"]["enabled_toolsets"] == ["web"]
+        assert created["agent"].valid_tool_names == {"web_search"}
+        assert created["agent"].tools == [
+            {"type": "function", "function": {"name": "web_search"}}
+        ]
+        assert created["kwargs"]["max_iterations"] == 3
+        assert created["kwargs"]["skip_memory"] is True
+        assert created["run"]["user_message"] == "hello"
+        assert created["run"]["system_message"] == "system"
+        assert created["run"]["task_id"].startswith("playground-")
+        assert created["agent"].shutdown_called is True
+        assert created["agent"].close_called is True
+
     def test_config_raw_get(self):
         resp = self.client.get("/api/config/raw")
         assert resp.status_code == 200

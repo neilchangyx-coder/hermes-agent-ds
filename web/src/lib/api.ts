@@ -182,6 +182,14 @@ export const api = {
       body: JSON.stringify({ name, enabled }),
     }),
   getToolsets: () => fetchJSON<ToolsetInfo[]>("/api/tools/toolsets"),
+  getPlaygroundOptions: () =>
+    fetchJSON<PlaygroundOptionsResponse>("/api/playground/options"),
+  runPlayground: (body: PlaygroundRunRequest) =>
+    fetchJSON<PlaygroundRunResponse>("/api/playground/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 
   // Session search (FTS5)
   searchSessions: (q: string) =>
@@ -599,6 +607,65 @@ export interface ModelOptionsResponse {
   model?: string;
   provider?: string;
   providers?: ModelOptionProvider[];
+}
+
+export interface PlaygroundOptionsResponse {
+  models: ModelOptionsResponse;
+  toolsets: ToolsetInfo[];
+  tools: string[];
+  defaults: {
+    provider?: string;
+    model?: string;
+    enabled_toolsets?: string[];
+    enabled_tools?: string[];
+    max_iterations?: number;
+    skip_memory?: boolean;
+    save_trajectory?: boolean;
+  };
+}
+
+export interface PlaygroundRunRequest {
+  provider?: string;
+  model?: string;
+  system_prompt?: string;
+  user_prompt: string;
+  enabled_toolsets?: string[];
+  enabled_tools?: string[];
+  disabled_toolsets?: string[];
+  max_iterations?: number;
+  skip_memory?: boolean;
+  save_trajectory?: boolean;
+  temperature?: number | null;
+  top_p?: number | null;
+}
+
+export interface PlaygroundToolCall {
+  id: string;
+  name: string;
+  arguments: string;
+  result: string | null;
+}
+
+export interface PlaygroundRunResponse {
+  ok: boolean;
+  session_id?: string;
+  elapsed_ms?: number;
+  final_response?: string | null;
+  messages?: unknown[];
+  tool_calls?: PlaygroundToolCall[];
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    reasoning_tokens?: number;
+    total_tokens?: number;
+    estimated_cost_usd?: number;
+    cost_status?: string;
+    cost_source?: string;
+  };
+  result?: unknown;
+  error?: string;
 }
 
 export interface AuxiliaryTaskAssignment {

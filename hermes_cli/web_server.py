@@ -22,6 +22,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -54,7 +55,7 @@ try:
     from fastapi.middleware.cors import CORSMiddleware
     from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
     from fastapi.staticfiles import StaticFiles
-    from pydantic import BaseModel
+    from pydantic import BaseModel, Field
 except ImportError:
     raise SystemExit(
         "Web UI requires fastapi and uvicorn.\n"
@@ -458,6 +459,21 @@ class ModelAssignment(BaseModel):
     provider: str
     model: str
     task: str = ""
+
+
+class PlaygroundRunRequest(BaseModel):
+    provider: str = ""
+    model: str = ""
+    system_prompt: str = ""
+    user_prompt: str
+    enabled_toolsets: List[str] = Field(default_factory=list)
+    enabled_tools: Optional[List[str]] = None
+    disabled_toolsets: List[str] = Field(default_factory=list)
+    max_iterations: int = 8
+    skip_memory: bool = True
+    save_trajectory: bool = False
+    temperature: Optional[float] = None
+    top_p: Optional[float] = None
 
 
 _GATEWAY_HEALTH_URL = os.getenv("GATEWAY_HEALTH_URL")
@@ -957,8 +973,7 @@ _AUX_TASK_SLOTS: Tuple[str, ...] = (
 )
 
 
-@app.get("/api/model/options")
-def get_model_options():
+def _model_options_payload(*, max_models: int = 50) -> Dict[str, Any]:
     """Return authenticated providers + their curated model lists.
 
     REST equivalent of the ``model.options`` JSON-RPC on tui_gateway, so the
@@ -966,40 +981,45 @@ def get_model_options():
     The response shape matches ``model.options`` 1:1 so ``ModelPickerDialog``
     can share the same types.
     """
+    from hermes_cli.model_switch import list_authenticated_providers
+
+    cfg = load_config()
+    model_cfg = cfg.get("model", {})
+    if isinstance(model_cfg, dict):
+        current_model = model_cfg.get("default", model_cfg.get("name", "")) or ""
+        current_provider = model_cfg.get("provider", "") or ""
+        current_base_url = model_cfg.get("base_url", "") or ""
+    else:
+        current_model = str(model_cfg) if model_cfg else ""
+        current_provider = ""
+        current_base_url = ""
+
+    user_providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
+    custom_providers = (
+        cfg.get("custom_providers")
+        if isinstance(cfg.get("custom_providers"), list)
+        else []
+    )
+
+    providers = list_authenticated_providers(
+        current_provider=current_provider,
+        current_base_url=current_base_url,
+        current_model=current_model,
+        user_providers=user_providers,
+        custom_providers=custom_providers,
+        max_models=max_models,
+    )
+    return {
+        "providers": providers,
+        "model": current_model,
+        "provider": current_provider,
+    }
+
+
+@app.get("/api/model/options")
+def get_model_options():
     try:
-        from hermes_cli.model_switch import list_authenticated_providers
-
-        cfg = load_config()
-        model_cfg = cfg.get("model", {})
-        if isinstance(model_cfg, dict):
-            current_model = model_cfg.get("default", model_cfg.get("name", "")) or ""
-            current_provider = model_cfg.get("provider", "") or ""
-            current_base_url = model_cfg.get("base_url", "") or ""
-        else:
-            current_model = str(model_cfg) if model_cfg else ""
-            current_provider = ""
-            current_base_url = ""
-
-        user_providers = cfg.get("providers") if isinstance(cfg.get("providers"), dict) else {}
-        custom_providers = (
-            cfg.get("custom_providers")
-            if isinstance(cfg.get("custom_providers"), list)
-            else []
-        )
-
-        providers = list_authenticated_providers(
-            current_provider=current_provider,
-            current_base_url=current_base_url,
-            current_model=current_model,
-            user_providers=user_providers,
-            custom_providers=custom_providers,
-            max_models=50,
-        )
-        return {
-            "providers": providers,
-            "model": current_model,
-            "provider": current_provider,
-        }
+        return _model_options_payload(max_models=50)
     except Exception:
         _log.exception("GET /api/model/options failed")
         raise HTTPException(status_code=500, detail="Failed to list model options")
@@ -2628,8 +2648,7 @@ async def toggle_skill(body: SkillToggle):
     return {"ok": True, "name": body.name, "enabled": body.enabled}
 
 
-@app.get("/api/tools/toolsets")
-async def get_toolsets():
+def _toolsets_payload() -> List[Dict[str, Any]]:
     from hermes_cli.tools_config import (
         _get_effective_configurable_toolsets,
         _get_platform_tools,
@@ -2658,6 +2677,169 @@ async def get_toolsets():
             "tools": tools,
         })
     return result
+
+
+@app.get("/api/tools/toolsets")
+async def get_toolsets():
+    return _toolsets_payload()
+
+
+def _extract_playground_tool_calls(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Build a compact tool-call view from OpenAI-format messages."""
+    calls: List[Dict[str, Any]] = []
+    by_id: Dict[str, Dict[str, Any]] = {}
+    for msg in messages or []:
+        if msg.get("role") == "assistant":
+            for tc in msg.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") or {}
+                item = {
+                    "id": tc.get("id", ""),
+                    "name": fn.get("name", ""),
+                    "arguments": fn.get("arguments", ""),
+                    "result": None,
+                }
+                calls.append(item)
+                if item["id"]:
+                    by_id[item["id"]] = item
+        elif msg.get("role") == "tool":
+            tcid = msg.get("tool_call_id", "")
+            if tcid and tcid in by_id:
+                by_id[tcid]["result"] = msg.get("content", "")
+    return calls
+
+
+@app.get("/api/playground/options")
+async def get_playground_options():
+    """Return model and tool choices for isolated playground runs."""
+    try:
+        model_options = _model_options_payload(max_models=5000)
+        toolsets = _toolsets_payload()
+        all_tools = sorted({
+            tool
+            for toolset in toolsets
+            for tool in (toolset.get("tools") or [])
+            if tool
+        })
+        defaults = {
+            "provider": model_options.get("provider", ""),
+            "model": model_options.get("model", ""),
+            "enabled_toolsets": [
+                t.get("name", "") for t in toolsets if t.get("enabled")
+            ],
+            "enabled_tools": sorted({
+                tool
+                for t in toolsets
+                if t.get("enabled")
+                for tool in (t.get("tools") or [])
+                if tool
+            }),
+            "max_iterations": 8,
+            "skip_memory": True,
+            "save_trajectory": False,
+        }
+        return {
+            "models": model_options,
+            "toolsets": toolsets,
+            "tools": all_tools,
+            "defaults": defaults,
+        }
+    except Exception:
+        _log.exception("GET /api/playground/options failed")
+        raise HTTPException(status_code=500, detail="Failed to load playground options")
+
+
+@app.post("/api/playground/run")
+async def post_playground_run(body: PlaygroundRunRequest):
+    """Run a one-off isolated AIAgent turn with caller-supplied prompt/tools."""
+    user_prompt = (body.user_prompt or "").strip()
+    if not user_prompt:
+        raise HTTPException(status_code=400, detail="user_prompt is required")
+
+    max_iterations = max(1, min(int(body.max_iterations or 8), 50))
+    request_overrides: Dict[str, Any] = {}
+    if body.temperature is not None:
+        request_overrides["temperature"] = body.temperature
+    if body.top_p is not None:
+        request_overrides["top_p"] = body.top_p
+
+    session_id = f"playground-{uuid.uuid4()}"
+    started = time.monotonic()
+    agent = None
+    try:
+        from run_agent import AIAgent
+
+        agent = AIAgent(
+            provider=(body.provider or None),
+            model=(body.model or ""),
+            max_iterations=max_iterations,
+            enabled_toolsets=list(body.enabled_toolsets or []),
+            disabled_toolsets=list(body.disabled_toolsets or []),
+            save_trajectories=bool(body.save_trajectory),
+            quiet_mode=True,
+            platform="playground",
+            session_id=session_id,
+            skip_memory=bool(body.skip_memory),
+            request_overrides=request_overrides,
+        )
+        if body.enabled_tools is not None:
+            selected_tools = set(body.enabled_tools)
+            agent.tools = [
+                tool for tool in (agent.tools or [])
+                if tool.get("function", {}).get("name") in selected_tools
+            ]
+            agent.valid_tool_names = {
+                tool.get("function", {}).get("name")
+                for tool in (agent.tools or [])
+                if tool.get("function", {}).get("name")
+            }
+        result = agent.run_conversation(
+            user_message=user_prompt,
+            system_message=body.system_prompt or None,
+            task_id=session_id,
+        )
+        messages = result.get("messages", []) if isinstance(result, dict) else []
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "result": result,
+            "final_response": result.get("final_response") if isinstance(result, dict) else "",
+            "messages": messages,
+            "tool_calls": _extract_playground_tool_calls(messages),
+            "usage": {
+                "input_tokens": result.get("input_tokens", 0),
+                "output_tokens": result.get("output_tokens", 0),
+                "cache_read_tokens": result.get("cache_read_tokens", 0),
+                "cache_write_tokens": result.get("cache_write_tokens", 0),
+                "reasoning_tokens": result.get("reasoning_tokens", 0),
+                "total_tokens": result.get("total_tokens", 0),
+                "estimated_cost_usd": result.get("estimated_cost_usd", 0),
+                "cost_status": result.get("cost_status", ""),
+                "cost_source": result.get("cost_source", ""),
+            } if isinstance(result, dict) else {},
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        _log.exception("POST /api/playground/run failed")
+        return {
+            "ok": False,
+            "session_id": session_id,
+            "elapsed_ms": int((time.monotonic() - started) * 1000),
+            "error": str(exc),
+        }
+    finally:
+        if agent is not None:
+            try:
+                agent.shutdown_memory_provider()
+            except Exception:
+                pass
+            try:
+                agent.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
